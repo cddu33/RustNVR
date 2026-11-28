@@ -78,9 +78,14 @@ ARG ORT_VARIANT=cpu
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl python3 \
     && rm -rf /var/lib/apt/lists/*
-COPY scripts/fetch-onnxruntime.sh /src/scripts/
+COPY scripts/fetch-onnxruntime.sh scripts/fetch-intel-compute.sh /src/scripts/
+# OpenVINO: also the compute driver of the Intel graphics chips, which
+# Debian 13 does not have (Intel's packages, as Frigate; /intel is empty
+# otherwise).
 RUN ARCH=x86_64; [ "$TARGETARCH" = arm64 ] && ARCH=aarch64; \
-    bash /src/scripts/fetch-onnxruntime.sh "$ARCH" /ort "$ORT_VARIANT"
+    bash /src/scripts/fetch-onnxruntime.sh "$ARCH" /ort "$ORT_VARIANT" \
+    && mkdir -p /intel \
+    && if [ "$ORT_VARIANT" = openvino ]; then bash /src/scripts/fetch-intel-compute.sh /intel; fi
 
 # --- Final image -------------------------------------------------------------
 FROM debian:trixie-slim
@@ -94,11 +99,13 @@ FROM debian:trixie-slim
 # driver of the Intel graphics chips (OpenCL).
 ARG TARGETARCH
 ARG ORT_VARIANT=cpu
+COPY --from=ort /intel/ /tmp/intel/
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ffmpeg ca-certificates tzdata pci.ids mesa-va-drivers libusb-1.0-0 \
     && if [ "$ORT_VARIANT" = openvino ]; then \
-         apt-get install -y --no-install-recommends ocl-icd-libopencl1 intel-opencl-icd; \
+         apt-get install -y --no-install-recommends ocl-icd-libopencl1 /tmp/intel/*.deb; \
        fi \
+    && rm -rf /tmp/intel \
     && if [ "$TARGETARCH" = amd64 ]; then \
          apt-get install -y --no-install-recommends intel-media-va-driver i965-va-driver; \
        fi \

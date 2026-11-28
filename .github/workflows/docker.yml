@@ -3,6 +3,7 @@
 #   ghcr.io/guiyomee/rustnvr:latest       every push to main
 #   ghcr.io/guiyomee/rustnvr:2026.11.01   a release tag v2026.11.01
 #   ghcr.io/guiyomee/rustnvr:sha-abc1234  every build
+# (A fork publishes to its own ghcr.io/<owner>/<repository>.)
 # For linux/amd64 and linux/arm64 (Raspberry Pi 4 and 5, other ARM 64-bit).
 # The same tags ending in -openvino (Intel graphics chip) and -cuda (NVIDIA
 # card): ONNX Runtime for the graphics card, linux/amd64 only.
@@ -91,11 +92,15 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      # The registry of the repository that builds (ghcr.io/guiyomee/rustnvr,
+      # or a fork's): registry names must be lowercase.
+      - id: image
+        run: echo "name=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+
       - id: meta
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
-          # Registry names must be lowercase.
-          images: ghcr.io/guiyomee/rustnvr
+          images: ${{ steps.image.outputs.name }}
           flavor: |
             suffix=${{ matrix.suffix }},onlatest=true
           tags: |

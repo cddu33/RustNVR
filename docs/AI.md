@@ -483,7 +483,7 @@ installation, à la place de celle du processeur ; x86-64 seulement) :
 | Version | Contenu | Taille | Sur la machine |
 |---|---|---|---|
 | `cpu` (défaut, archive) | ONNX Runtime 1.32.0 de Microsoft | 34 Mo | rien |
-| `openvino` | ONNX Runtime 1.24.1 d'Intel (paquet `onnxruntime-openvino`) avec OpenVINO 2025.4 et ses greffons CPU, GPU, NPU | 160 Mo | le pilote de calcul Intel (`intel-opencl-icd`), `/dev/dri` |
+| `openvino` | ONNX Runtime 1.24.1 d'Intel (paquet `onnxruntime-openvino`) avec OpenVINO 2025.4 et ses greffons CPU, GPU, NPU | 160 Mo | le pilote de calcul Intel (OpenCL), `/dev/dri` |
 | `cuda` | ONNX Runtime 1.32.0 GPU de Microsoft et les bibliothèques NVIDIA qu'il demande : CUDA 13 (runtime, cuBLAS, cuFFT, cuRAND, NVRTC) et cuDNN 9, tirées des paquets PyPI de NVIDIA (licences NVIDIA dans `cuda/`) | 1,3 Go téléchargés, 2,2 Go installés | le pilote NVIDIA **580 ou plus récent**, une carte **Turing ou plus récente** (GTX 16xx, RTX 20xx et suivantes : CUDA 13 ne prend plus les Maxwell, Pascal, Volta) |
 
 Toutes viennent de PyPI, empreintes SHA-256 fixées dans
@@ -499,7 +499,11 @@ rustnvr-update --gpu openvino     # ou --gpu cuda ; --gpu cpu pour revenir
 
 (`install.sh --gpu …` à la première installation.) Le choix est gardé par
 les mises à jour suivantes, qui ne retéléchargent que si la version change.
-`--gpu openvino` installe aussi `intel-opencl-icd`. Pour NVIDIA, le pilote
+`--gpu openvino` installe aussi le pilote de calcul Intel : le paquet
+`intel-opencl-icd` du système (Ubuntu), sinon les paquets d'Intel
+(Debian 13 n'en a pas), ceux que prend Frigate, empreintes vérifiées par
+`scripts/fetch-intel-compute.sh` : version actuelle (Core 11e génération et
+après, N100, Arc) et ancienne (Core 6e à 10e génération). Pour NVIDIA, le pilote
 s'installe à part (paquet `nvidia-driver` 580+ ou celui de NVIDIA) ;
 `nvidia-smi` doit voir la carte.
 
@@ -528,8 +532,9 @@ s'installe à part (paquet `nvidia-driver` 580+ ou celui de NVIDIA) ;
   (`rustnvr-lxc.sh --ai-gpu cuda` le fait à la création ; le pilote et les
   périphériques restent à faire).
 
-**Docker** : images `ghcr.io/guiyomee/rustnvr:latest-openvino` et
-`:latest-cuda` (amd64), au lieu de `:latest` :
+**Docker** : images `ghcr.io/guiyomee/rustnvr:latest-openvino` (avec le
+pilote de calcul Intel) et `:latest-cuda` (amd64), au lieu de `:latest` (un
+fork publie les siennes sous `ghcr.io/<compte>/<dépôt>`) :
 
 ```yaml
     image: ghcr.io/guiyomee/rustnvr:latest-openvino
