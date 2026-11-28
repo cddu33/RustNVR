@@ -47,9 +47,49 @@ pub(crate) struct EventsQuery {
     from: Option<i64>,
     to: Option<i64>,
     limit: Option<u32>,
+    /// Comma-separated object labels: events where one was recognized.
+    objects: Option<String>,
+    /// Comma-separated zone names: events in one of them.
+    zones: Option<String>,
+    /// Part of a plate read (`AB-123`, `ab123`: separators and case do not
+    /// matter).
+    plate: Option<String>,
 }
 
-/// `GET /events?camera=&from=&to=&limit=`: events overlapping the period, newest first.
+/// The plate searched: letters and digits in capitals, separators
+/// dropped; `None` when absent or empty.
+fn plate_param(value: Option<&str>) -> Result<Option<String>, ApiError> {
+    let Some(value) = value else { return Ok(None) };
+    let plate: String = value
+        .chars()
+        .filter(|c| !matches!(c, ' ' | '-' | '.'))
+        .map(|c| c.to_ascii_uppercase())
+        .collect();
+    if plate.len() > 16 || !plate.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return Err(ApiError::bad_request(
+            "plate: letters and digits only, at most 16",
+        ));
+    }
+    Ok((!plate.is_empty()).then_some(plate))
+}
+
+/// `a,b,c` as a list (empty items dropped); `None` when absent or empty.
+fn list_param(value: Option<&str>) -> Result<Option<Vec<String>>, ApiError> {
+    let Some(value) = value else { return Ok(None) };
+    let items: Vec<String> = value
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect();
+    if items.len() > 64 || items.iter().any(|s| s.len() > 64) {
+        return Err(ApiError::bad_request("too many or too long filter values"));
+    }
+    Ok((!items.is_empty()).then_some(items))
+}
+
+/// `GET /events?camera=&from=&to=&limit=&objects=&zones=&plate=`: events
+/// overlapping the period, newest first.
 pub(crate) async fn events(
     State(state): State<Arc<ApiState>>,
     principal: Option<axum::Extension<crate::auth::Principal>>,
@@ -75,6 +115,9 @@ pub(crate) async fn events(
             from_ms: from,
             to_ms: to,
             limit: q.limit.unwrap_or(200).min(MAX_EVENTS_PER_QUERY),
+            objects: list_param(q.objects.as_deref())?,
+            zones: list_param(q.zones.as_deref())?,
+            plate: plate_param(q.plate.as_deref())?,
         })
         .await
         .map_err(internal)?;
@@ -385,13 +428,19 @@ fn admin_only(principal: Option<&axum::Extension<crate::auth::Principal>>) -> Re
     Ok(())
 }
 
-/// `GET /webhooks`: webhooks in effect (administrators only).
+/// `GET /webhooks`: webhooks in effect (administrators only; secrets masked
+/// for a read-only token).
 pub(crate) async fn webhooks(
     State(state): State<Arc<ApiState>>,
     principal: Option<axum::Extension<crate::auth::Principal>>,
 ) -> Result<Json<Vec<rustnvr_core::config::WebhookConfig>>, ApiError> {
     admin_only(principal.as_ref())?;
-    Ok(Json(control(&state)?.webhooks().await))
+    let hooks = control(&state)?.webhooks().await;
+    // A read-only token sees the webhooks, never their addresses or tokens.
+    if principal.is_some_and(|p| p.read_only) {
+        return Ok(Json(hooks.iter().map(|h| h.masked()).collect()));
+    }
+    Ok(Json(hooks))
 }
 
 /// `PUT /webhooks`: replaces every webhook.
@@ -425,14 +474,83 @@ pub(crate) async fn test_webhook(
 
 /// `GET /updates`: last check for new versions.
 pub(crate) async fn updates(State(state): State<Arc<ApiState>>) -> Json<crate::dto::UpdateStatus> {
-    Json(state.update_status())
+    Json(with_install(state.update_status()).await)
+}
+
+/// The status with what concerns an update asked from the interface.
+async fn with_install(mut status: crate::dto::UpdateStatus) -> crate::dto::UpdateStatus {
+    let (available, last) = tokio::task::spawn_blocking(|| {
+        (crate::self_update::available(), crate::self_update::state())
+    })
+    .await
+    .unwrap_or((false, None));
+    status.can_install = available;
+    status.install_state = last;
+    status
+}
+
+/// Body of `POST /updates/install`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct InstallInput {
+    /// Version tag to install, as given by `latest`.
+    version: String,
+}
+
+/// An update started from here does not wait for another this long.
+const INSTALL_RUNNING_MS: i64 = 15 * 60_000;
+
+/// `POST /updates/install` (administrators): asks root to install a version
+/// (installation made by `install.sh` only; Docker updates its image).
+pub(crate) async fn install_update(
+    State(state): State<Arc<ApiState>>,
+    Json(input): Json<InstallInput>,
+) -> Result<(axum::http::StatusCode, Json<crate::dto::UpdateStatus>), ApiError> {
+    if !crate::self_update::valid_tag(&input.version) {
+        return Err(ApiError::bad_request(format!(
+            "version attendue sous la forme v2026.11.10, pas {:?}",
+            input.version
+        )));
+    }
+    let version = input.version.clone();
+    let asked = tokio::task::spawn_blocking(move || {
+        if !crate::self_update::available() {
+            return Err(ApiError::bad_request(
+                "mise à jour depuis l'interface impossible ici : installation Docker ou faite sans install.sh",
+            ));
+        }
+        let now = unix_ms(SystemTime::now());
+        let running = crate::self_update::state().is_some_and(|s| {
+            s.state == "running" && s.at_ms.is_some_and(|at| now - at < INSTALL_RUNNING_MS)
+        });
+        if crate::self_update::pending() || running {
+            return Err(ApiError::new(
+                axum::http::StatusCode::CONFLICT,
+                "conflict",
+                "une mise à jour est déjà en cours",
+            ));
+        }
+        crate::self_update::request(&version).map_err(|e| {
+            ApiError::unavailable(format!("demande de mise à jour impossible : {e}"))
+        })
+    })
+    .await
+    .map_err(|e| ApiError::unavailable(e.to_string()))?;
+    asked?;
+    tracing::info!(version = %input.version, "update asked from the interface");
+    Ok((
+        axum::http::StatusCode::ACCEPTED,
+        Json(with_install(state.update_status()).await),
+    ))
 }
 
 /// `POST /updates/check`: checks the watched repository now.
 pub(crate) async fn check_updates(
     State(state): State<Arc<ApiState>>,
 ) -> Result<Json<crate::dto::UpdateStatus>, ApiError> {
-    Ok(Json(control(&state)?.check_updates().await))
+    Ok(Json(
+        with_install(control(&state)?.check_updates().await).await,
+    ))
 }
 
 /// Body of `PUT /updates`.
@@ -449,7 +567,9 @@ pub(crate) async fn set_updates(
     State(state): State<Arc<ApiState>>,
     Json(input): Json<UpdatesInput>,
 ) -> Result<Json<crate::dto::UpdateStatus>, ApiError> {
-    Ok(Json(control(&state)?.set_updates(input.check).await?))
+    Ok(Json(
+        with_install(control(&state)?.set_updates(input.check).await?).await,
+    ))
 }
 
 /// Query of `GET /logs`.
@@ -500,4 +620,114 @@ pub(crate) async fn logs(
         q.limit.unwrap_or(500).min(2000),
     );
     Ok(Json(LogsDto { entries, last_seq }))
+}
+
+/// `GET /wall`: the settings of the video wall, the same on every device.
+pub(crate) async fn wall(State(state): State<Arc<ApiState>>) -> Json<crate::dto::WallSettings> {
+    Json(state.wall())
+}
+
+/// What is wrong with wall settings, if anything.
+fn wall_problems(wall: &crate::dto::WallSettings) -> Option<String> {
+    if wall.cameras.len() > MAX_CAMERA_ORDER {
+        return Some("too many cameras".to_owned());
+    }
+    let mut seen = std::collections::HashSet::new();
+    if let Some(id) = wall
+        .cameras
+        .iter()
+        .find(|id| CameraId::new(id.as_str()).is_err() || !seen.insert(id.as_str()))
+    {
+        return Some(format!("invalid or repeated camera {id:?}"));
+    }
+    wall.columns
+        .filter(|c| !(1..=4).contains(c))
+        .map(|c| format!("columns must be between 1 and 4, not {c}"))
+}
+
+/// `PUT /wall`: the settings of the video wall, kept on the server for every
+/// device (administrators).
+pub(crate) async fn set_wall(
+    State(state): State<Arc<ApiState>>,
+    Json(input): Json<crate::dto::WallSettings>,
+) -> Result<Json<crate::dto::WallSettings>, ApiError> {
+    if let Some(problem) = wall_problems(&input) {
+        return Err(ApiError::bad_request(problem));
+    }
+    let json = serde_json::to_string(&input).map_err(internal)?;
+    database(&state)?
+        .set_wall_settings(&json)
+        .await
+        .map_err(internal)?;
+    state.set_wall(input);
+    Ok(Json(state.wall()))
+}
+
+/// `PUT /camera-order` body, and answer of `GET /camera-order`.
+#[derive(Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CameraOrderInput {
+    /// Camera identifiers, first first; empty: the configuration's order.
+    cameras: Vec<String>,
+}
+
+/// `GET /camera-order`: the order chosen in the interface (empty: none).
+pub(crate) async fn camera_order(State(state): State<Arc<ApiState>>) -> Json<CameraOrderInput> {
+    Json(CameraOrderInput {
+        cameras: state.camera_order(),
+    })
+}
+
+/// Most cameras an order may list.
+const MAX_CAMERA_ORDER: usize = 1000;
+
+/// `PUT /camera-order`: the order of the cameras, kept on the server for
+/// every device and account (administrators).
+pub(crate) async fn set_camera_order(
+    State(state): State<Arc<ApiState>>,
+    Json(input): Json<CameraOrderInput>,
+) -> Result<axum::http::StatusCode, ApiError> {
+    if input.cameras.len() > MAX_CAMERA_ORDER {
+        return Err(ApiError::bad_request("too many cameras"));
+    }
+    let mut seen = std::collections::HashSet::new();
+    for id in &input.cameras {
+        if rustnvr_core::CameraId::new(id).is_err() || !seen.insert(id.as_str()) {
+            return Err(ApiError::bad_request(format!(
+                "invalid or repeated camera {id:?}"
+            )));
+        }
+    }
+    database(&state)?
+        .set_camera_order(&input.cameras)
+        .await
+        .map_err(internal)?;
+    state.set_camera_order(input.cameras);
+    let _ = state.events.send(rustnvr_core::NvrEvent::CamerasChanged);
+    Ok(axum::http::StatusCode::NO_CONTENT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dto::WallSettings;
+
+    #[test]
+    fn checks_the_wall_settings() {
+        assert_eq!(wall_problems(&WallSettings::default()), None);
+        let wall = |cameras: &[&str], columns| WallSettings {
+            cameras: cameras.iter().map(|c| (*c).to_owned()).collect(),
+            columns,
+            focus: false,
+        };
+        assert_eq!(wall_problems(&wall(&["garage", "entree"], Some(4))), None);
+        assert!(wall_problems(&wall(&["garage", "garage"], None)).is_some());
+        assert!(wall_problems(&wall(&["../x"], None)).is_some());
+        assert!(wall_problems(&wall(&[], Some(0))).is_some());
+        assert!(wall_problems(&wall(&[], Some(5))).is_some());
+        // Absent fields: every camera, automatic layout, enlarged motion.
+        let parsed: WallSettings = serde_json::from_str("{}").expect("json");
+        assert_eq!(parsed, WallSettings::default());
+        assert!(serde_json::from_str::<WallSettings>(r#"{"other":1}"#).is_err());
+    }
 }

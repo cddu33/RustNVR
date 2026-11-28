@@ -997,6 +997,90 @@ struct ManagedAiFile {
 /// settings entered in the web interface; it replaces `[updates]`.
 pub const MANAGED_UPDATES_FILE: &str = "updates.ui.toml";
 
+/// Name of the file, next to the configuration file, holding the automatic
+/// backups chosen in the web interface ([`AutoBackupConfig`]). Read by the
+/// application only: it is not a section of `config.toml`.
+pub const MANAGED_BACKUP_FILE: &str = "backup.ui.toml";
+
+/// Longest wait between two automatic backups (days).
+pub const AUTO_BACKUP_MAX_DAYS: u32 = 30;
+/// Most automatic backups kept.
+pub const AUTO_BACKUP_MAX_KEEP: u32 = 52;
+
+/// Automatic backups of the configuration, encrypted like the backups of
+/// Paramètres → Sauvegarde, written to a storage destination.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AutoBackupConfig {
+    /// Make them.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Identifier of the storage destination written to (`local` or a
+    /// share; not a remote destination, whose directory is an outbox).
+    #[serde(default)]
+    pub destination: String,
+    /// A new backup once the last one is this many days old.
+    #[serde(default = "default_auto_backup_days")]
+    pub every_days: u32,
+    /// Backups kept (the oldest are deleted).
+    #[serde(default = "default_auto_backup_keep")]
+    pub keep: u32,
+    /// Passphrase they are encrypted with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passphrase: Option<String>,
+}
+
+fn default_auto_backup_days() -> u32 {
+    7
+}
+
+fn default_auto_backup_keep() -> u32 {
+    4
+}
+
+impl Default for AutoBackupConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            destination: String::new(),
+            every_days: default_auto_backup_days(),
+            keep: default_auto_backup_keep(),
+            passphrase: None,
+        }
+    }
+}
+
+impl AutoBackupConfig {
+    /// What is wrong with these settings (French, for the interface);
+    /// `min_passphrase`: shortest passphrase accepted.
+    pub fn problems(&self, min_passphrase: usize) -> Vec<String> {
+        let mut out = Vec::new();
+        if !(1..=AUTO_BACKUP_MAX_DAYS).contains(&self.every_days) {
+            out.push(format!("fréquence : de 1 à {AUTO_BACKUP_MAX_DAYS} jours"));
+        }
+        if !(1..=AUTO_BACKUP_MAX_KEEP).contains(&self.keep) {
+            out.push(format!(
+                "sauvegardes gardées : de 1 à {AUTO_BACKUP_MAX_KEEP}"
+            ));
+        }
+        if self.enabled {
+            if self.destination.is_empty() {
+                out.push("choisissez où écrire les sauvegardes".to_owned());
+            }
+            if self
+                .passphrase
+                .as_deref()
+                .is_none_or(|p| p.chars().count() < min_passphrase)
+            {
+                out.push(format!(
+                    "phrase secrète : {min_passphrase} caractères au moins"
+                ));
+            }
+        }
+        out
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ManagedUpdatesFile {
@@ -1039,6 +1123,10 @@ pub enum WebhookEvent {
     /// The recording of a camera failed (disk full, write error…), then a
     /// segment of it was written again. Limited by cameras, not by objects.
     Recording,
+    /// Object recognition failed several times in a row (provider not
+    /// answering, model unreadable), then worked again. Not limited by
+    /// cameras nor objects.
+    Ai,
 }
 
 fn default_webhook_events() -> Vec<WebhookEvent> {
@@ -1137,6 +1225,19 @@ pub struct WebhookConfig {
     /// recording) always go through.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub cooldown_minutes: u32,
+    /// When detections are called (motion, objects, crossings); empty: all
+    /// the time. Failures (storage, camera, recording) always go through.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub schedule: Vec<crate::schedule::TimeRange>,
+    /// Discord, ntfy, Telegram: a short video of each event called is sent
+    /// too, once its recording is finished (about a minute later).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub clip: bool,
+    /// Journeys between cameras: the first camera of a journey is called as
+    /// usual, the next ones are not, and one message sums the journey up at
+    /// its end (with its video when `clip`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub journeys: bool,
 }
 
 impl WebhookConfig {
@@ -1159,6 +1260,7 @@ impl WebhookConfig {
     pub fn problems(&self) -> Vec<String> {
         let mut out = Vec::new();
         let what = format!("webhook {:?}", self.name);
+        out.extend(crate::schedule::problems(&self.schedule, &what));
         if self.name.trim().is_empty() {
             out.push("webhook : nom manquant".to_owned());
         }
@@ -1234,6 +1336,23 @@ impl WebhookConfig {
             }
         }
         out
+    }
+
+    /// The webhook without its secrets, for a reader who may not change it
+    /// (read-only API token): the address keeps its scheme and host only,
+    /// the token is replaced by `•••`, and the kind is stated.
+    pub fn masked(&self) -> Self {
+        let url = match self.url.split_once("://") {
+            _ if self.url.is_empty() => String::new(),
+            Some((scheme, _)) => format!("{scheme}://{}/•••", self.host()),
+            None => "•••".to_owned(),
+        };
+        Self {
+            url,
+            kind: Some(self.kind()),
+            token: self.token.as_ref().map(|_| "•••".to_owned()),
+            ..self.clone()
+        }
     }
 
     /// Host of the address, for logs (never the path nor the query).
@@ -1513,36 +1632,88 @@ pub struct AiConfig {
     pub labels: Vec<String>,
     /// Maximum duration of one analysis.
     pub timeout_seconds: u64,
-    /// Pictures analysed per event at most: the first one 1 s after the
-    /// start, then one every `interval_seconds` while the event lasts and
-    /// nothing is recognized.
+    /// Pictures analysed at the start of an event: the first one 1 s after
+    /// the start, then one every `interval_seconds` while the event lasts
+    /// and nothing is recognized (then `watch_seconds`).
     pub max_pictures: u32,
     /// Seconds between two analysed pictures of an event.
     pub interval_seconds: u64,
+    /// Once `max_pictures` were analysed without anything recognized, one
+    /// more picture every `watch_seconds` while the event lasts: rain, wind
+    /// or headlights can keep a motion going for minutes, and someone
+    /// passing meanwhile must still be seen. 0: no more pictures.
+    pub watch_seconds: u64,
     /// Keep every analysed picture, with what was found, in the default
     /// destination (`.captures`), to replay the recognition on them later.
     /// Deleted with the recordings (`retention_days`).
     pub keep_pictures: bool,
+    /// Read the license plate of the vehicles recognized (car, truck, bus,
+    /// motorcycle) on a picture of the main stream, with the two built-in
+    /// plate models (downloaded in Paramètres → Intelligence artificielle,
+    /// run in process whatever the recognition service).
+    pub plates: bool,
     /// A higher confidence at night (insects, headlights, rain in the
     /// infrared light fool the models more often).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub night: Option<AiNight>,
+    /// Plates known by their owner (« Voiture de Paul »): a plate read equal
+    /// to one of them carries its name (`DetectedObject::plate_owner`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub known_plates: Vec<KnownPlate>,
 }
 
-/// The night of the recognition: from `from` to `to` (local time of the
-/// server, `HH:MM`, across midnight when `from` is later), objects need
-/// `min_score`.
+/// A license plate known by its owner (`[[ai.known_plates]]`).
+#[derive(Debug, Clone, PartialEq, Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct KnownPlate {
+    /// The plate (`AB-123-CD`: separators and case do not matter).
+    pub plate: String,
+    /// Who it belongs to, as shown (« Paul », « Livreur »).
+    pub name: String,
+}
+
+/// Most known plates.
+pub const MAX_KNOWN_PLATES: usize = 500;
+
+/// `plate` as plates are read: capital letters and digits only.
+pub fn plate_key(plate: &str) -> String {
+    plate
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|c| c.to_ascii_uppercase())
+        .collect()
+}
+
+/// The night of the recognition: objects need `min_score`. The night is
+/// from `from` to `to` (local time of the server, `HH:MM`, across midnight
+/// when `from` is later), or, with `when = "night_vision"`, while the camera
+/// films in night vision (measured on its picture; the hours still apply
+/// while that is not known yet).
 #[derive(Debug, Clone, PartialEq, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct AiNight {
     /// Confidence needed at night (0..1).
     pub min_score: f32,
+    /// What makes the night: the hours, or the camera's night vision.
+    #[serde(default)]
+    pub when: AiNightWhen,
     /// Start of the night.
     #[serde(default = "default_night_from")]
     pub from: String,
     /// End of the night.
     #[serde(default = "default_night_to")]
     pub to: String,
+}
+
+/// What makes the night of the recognition.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AiNightWhen {
+    /// From `from` to `to`, the same for every camera.
+    #[default]
+    Hours,
+    /// While the camera films in night vision (black and white picture).
+    NightVision,
 }
 
 fn default_night_from() -> String {
@@ -1561,7 +1732,16 @@ pub fn minute_of_day(hhmm: &str) -> Option<u16> {
 }
 
 impl AiNight {
-    /// Whether minute `now` of the day (0..1440) is in the night.
+    /// Whether it is night for a camera at minute `now` of the day
+    /// (0..1440), given its night vision when known.
+    pub fn is_night(&self, now: u16, night_vision: Option<bool>) -> bool {
+        match (self.when, night_vision) {
+            (AiNightWhen::NightVision, Some(night)) => night,
+            _ => self.contains(now),
+        }
+    }
+
+    /// Whether minute `now` of the day (0..1440) is in the night hours.
     pub fn contains(&self, now: u16) -> bool {
         match (minute_of_day(&self.from), minute_of_day(&self.to)) {
             (Some(from), Some(to)) if from <= to => (from..to).contains(&now),
@@ -1580,8 +1760,11 @@ impl Default for AiConfig {
             timeout_seconds: 10,
             max_pictures: 5,
             interval_seconds: 3,
+            watch_seconds: 30,
             keep_pictures: false,
+            plates: false,
             night: None,
+            known_plates: Vec::new(),
         }
     }
 }
@@ -1616,6 +1799,33 @@ impl AiConfig {
     /// Every problem of these settings.
     pub fn problems(&self, env: impl Fn(&str) -> Option<String>) -> Vec<String> {
         let mut p = Vec::new();
+        if self.known_plates.len() > MAX_KNOWN_PLATES {
+            p.push(format!(
+                "ai.known_plates: {MAX_KNOWN_PLATES} plates at most"
+            ));
+        }
+        let mut seen = std::collections::HashSet::new();
+        for k in &self.known_plates {
+            let key = plate_key(&k.plate);
+            if !(2..=16).contains(&key.len()) {
+                p.push(format!(
+                    "ai.known_plates: plate {:?} must have 2 to 16 letters or digits",
+                    k.plate
+                ));
+            } else if !seen.insert(key) {
+                p.push(format!(
+                    "ai.known_plates: plate {:?} is listed twice",
+                    k.plate
+                ));
+            }
+            let name = k.name.trim();
+            if name.is_empty() || name.chars().count() > 64 || name.chars().any(char::is_control) {
+                p.push(format!(
+                    "ai.known_plates: the name of {:?} must have 1 to 64 characters",
+                    k.plate
+                ));
+            }
+        }
         if !(0.0..=1.0).contains(&self.min_score) {
             p.push("ai.min_score must be between 0 and 1".to_owned());
         }
@@ -1640,6 +1850,9 @@ impl AiConfig {
         }
         if !(1..=60).contains(&self.interval_seconds) {
             p.push("ai.interval_seconds must be between 1 and 60".to_owned());
+        }
+        if self.watch_seconds != 0 && !(10..=600).contains(&self.watch_seconds) {
+            p.push("ai.watch_seconds must be 0 (off) or between 10 and 600".to_owned());
         }
         if self.labels.iter().any(|l| l.trim().is_empty()) {
             p.push("ai.labels must not contain empty labels".to_owned());
@@ -2776,6 +2989,33 @@ main = { url = \"rtsp://x/b\" }
     }
 
     #[test]
+    fn known_plates_are_checked() {
+        assert_eq!(plate_key("ab-123 cd"), "AB123CD");
+        let plate = |plate: &str, name: &str| KnownPlate {
+            plate: plate.to_owned(),
+            name: name.to_owned(),
+        };
+        let ai = AiConfig {
+            known_plates: vec![
+                plate("AB-123-CD", "Paul"),
+                plate("ab123cd", "Lisa"),
+                plate("-", "x"),
+                plate("XY987ZT", " "),
+            ],
+            ..AiConfig::default()
+        };
+        let p = ai.problems(|_| None).join("\n");
+        assert!(p.contains("\"ab123cd\" is listed twice"), "{p}");
+        assert!(p.contains("\"-\" must have 2 to 16"), "{p}");
+        assert!(p.contains("name of \"XY987ZT\""), "{p}");
+        let ok = AiConfig {
+            known_plates: vec![plate("AB-123-CD", "Paul")],
+            ..AiConfig::default()
+        };
+        assert!(ok.problems(|_| None).is_empty());
+    }
+
+    #[test]
     fn ai_is_disabled_by_default_and_validated() {
         let none = Config::from_toml_with_env("", no_env).expect("empty");
         assert_eq!(none.ai.provider, None);
@@ -2803,6 +3043,19 @@ main = { url = \"rtsp://x/b\" }
     }
 
     #[test]
+    fn the_ai_keeps_watching_long_events() {
+        assert_eq!(AiConfig::default().watch_seconds, 30);
+        for (watch, valid) in [(0, true), (10, true), (600, true), (5, false), (601, false)] {
+            let toml = format!("[ai]\nwatch_seconds = {watch}\n");
+            let result = Config::from_toml_with_env(&toml, no_env);
+            assert_eq!(result.is_ok(), valid, "{watch}");
+            if let Err(e) = result {
+                assert!(e.to_string().contains("ai.watch_seconds"), "{e}");
+            }
+        }
+    }
+
+    #[test]
     fn night_threshold_of_the_recognition() {
         let ok = Config::from_toml_with_env(
             "[ai]\nmin_score = 0.5\nnight = { min_score = 0.8 }\n",
@@ -2811,8 +3064,22 @@ main = { url = \"rtsp://x/b\" }
         .expect("valid");
         let night = ok.ai.night.expect("night");
         assert_eq!((night.from.as_str(), night.to.as_str()), ("20:00", "07:00"));
+        assert_eq!(night.when, AiNightWhen::Hours);
         assert!(night.contains(23 * 60) && night.contains(6 * 60 + 59));
         assert!(!night.contains(7 * 60) && !night.contains(12 * 60));
+        // The hours whatever the camera films.
+        assert!(!night.is_night(12 * 60, Some(true)));
+        // Following the night vision; the hours while it is not known.
+        let ok = Config::from_toml_with_env(
+            "[ai]\nnight = { min_score = 0.8, when = \"night_vision\" }\n",
+            |_| None,
+        )
+        .expect("valid");
+        let night = ok.ai.night.expect("night");
+        assert_eq!(night.when, AiNightWhen::NightVision);
+        assert!(night.is_night(12 * 60, Some(true)));
+        assert!(!night.is_night(23 * 60, Some(false)));
+        assert!(night.is_night(23 * 60, None) && !night.is_night(12 * 60, None));
         assert_eq!(minute_of_day("06:05"), Some(365));
         assert_eq!(minute_of_day("6:05"), None);
         assert_eq!(minute_of_day("24:00"), None);
@@ -3083,6 +3350,9 @@ mod webhook_tests {
             image: true,
             messages: BTreeMap::new(),
             cooldown_minutes: 0,
+            schedule: Vec::new(),
+            clip: false,
+            journeys: false,
         }
     }
 
@@ -3198,6 +3468,16 @@ mod webhook_tests {
         assert!(h.problems().is_empty());
         assert_eq!(h.host(), "n8n.local:5678");
         assert_eq!(hook("http://10.0.0.2/x").host(), "10.0.0.2");
+        let masked = WebhookConfig {
+            token: Some("tk_secret".to_owned()),
+            ..h.clone()
+        }
+        .masked();
+        assert_eq!(masked.url, "https://n8n.local:5678/•••");
+        assert_eq!(masked.token.as_deref(), Some("•••"));
+        let discord = hook("https://discord.com/api/webhooks/123/abc").masked();
+        assert_eq!(discord.kind, Some(WebhookKind::Discord), "kind kept");
+        assert!(!discord.url.contains("abc"));
         assert!(!hook("ftp://host/x").problems().is_empty());
         let none = WebhookConfig {
             events: Vec::new(),

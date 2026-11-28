@@ -97,6 +97,8 @@ async fn capabilities(State(state): State<Arc<ApiState>>) -> Json<CapabilitiesDt
         recordings: true,
         export: state.ffmpeg_ok(),
         protect: state.database.get().is_some(),
+        bookmarks: state.database.get().is_some(),
+        journeys: state.database.get().is_some(),
         retention: state.control.get().is_some(),
         settings_write: state.control.get().is_some(),
         mqtt: state.control.get().is_some(),
@@ -483,13 +485,29 @@ async fn recording_file(
         .uri()
         .query()
         .is_some_and(|q| q.split('&').any(|p| p == "transcode=h264"));
-    if transcode {
-        let key = format!("{dest}_{camera}_{}", file.trim_end_matches(".mp4"));
+    // `?thumbnail=1`: its first picture (page Vidéos).
+    let thumbnail = req
+        .uri()
+        .query()
+        .is_some_and(|q| q.split('&').any(|p| p == "thumbnail=1"));
+    let key = format!("{dest}_{camera}_{}", file.trim_end_matches(".mp4"));
+    if thumbnail {
+        path = state.playback.thumbnail(&state, &path, &key).await?;
+    } else if transcode {
         path = state.playback.get(&state, &path, &key).await?;
     }
     // Serving a file never fails (`Infallible`): a missing file is a 404.
     let Ok(response) = ServeFile::new(path).oneshot(req).await;
-    Ok(response.into_response())
+    let mut response = response.into_response();
+    if thumbnail && response.status().is_success() {
+        // A recording never changes once written: its picture neither, so
+        // the browser keeps it a day instead of asking again.
+        response.headers_mut().insert(
+            axum::http::header::CACHE_CONTROL,
+            axum::http::HeaderValue::from_static("private, max-age=86400"),
+        );
+    }
+    Ok(response)
 }
 
 async fn api_not_found(req: Request) -> ApiError {
@@ -522,13 +540,18 @@ async fn interface_cache(req: Request, next: middleware::Next) -> Response {
         // browser would fail to run as a script, and cache).
         return (StatusCode::NOT_FOUND, [(header::CACHE_CONTROL, "no-cache")]).into_response();
     }
-    let value = if assets && res.status().is_success() {
-        "public, max-age=31536000, immutable"
+    if assets && res.status().is_success() {
+        res.headers_mut().insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("public, max-age=31536000, immutable"),
+        );
     } else {
-        "no-cache"
-    };
-    res.headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static(value));
+        // A route that chose its own caching (pictures of recordings…)
+        // keeps it.
+        res.headers_mut()
+            .entry(header::CACHE_CONTROL)
+            .or_insert(HeaderValue::from_static("no-cache"));
+    }
     res
 }
 
@@ -578,7 +601,7 @@ pub fn router(state: Arc<ApiState>, static_dir: &FsPath) -> Router {
         .route("/storage", get(storage))
         .route(
             "/recordings/{dest}/{camera}/{day}/{file}",
-            get(recording_file),
+            get(recording_file).delete(crate::deletion::delete_recording),
         )
         .route(
             "/storage/destinations",
@@ -591,7 +614,10 @@ pub fn router(state: Arc<ApiState>, static_dir: &FsPath) -> Router {
         .route("/events", get(detection::events))
         .route("/events/stats", get(crate::stats::stats))
         .route("/crossings", get(crate::stats::crossings))
-        .route("/events/{id}", get(detection::event))
+        .route(
+            "/events/{id}",
+            get(detection::event).delete(crate::deletion::delete_event),
+        )
         .route("/events/{id}/thumbnail", get(detection::thumbnail))
         .route("/cameras/{id}/snapshot", get(detection::snapshot))
         .route(
@@ -611,6 +637,20 @@ pub fn router(state: Arc<ApiState>, static_dir: &FsPath) -> Router {
             axum::routing::put(detection::set_detection_paused),
         )
         .route(
+            "/camera-order",
+            get(detection::camera_order).put(detection::set_camera_order),
+        )
+        .route("/wall", get(detection::wall).put(detection::set_wall))
+        .route(
+            "/journeys/settings",
+            get(crate::journeys::settings).put(crate::journeys::set_settings),
+        )
+        .route("/journeys/{id}", get(crate::journeys::journey))
+        .route(
+            "/journeys/{id}/export",
+            post(crate::export::prepare_journey),
+        )
+        .route(
             "/cameras/{id}/presence/reset",
             post(crate::stats::reset_presence),
         )
@@ -620,6 +660,7 @@ pub fn router(state: Arc<ApiState>, static_dir: &FsPath) -> Router {
         .route("/cameras/{id}/ptz/stop", post(crate::ptz::stop))
         .route("/cameras/{id}/reboot", post(crate::ptz::reboot))
         .route("/cameras/{id}/device", get(crate::ptz::device))
+        .route("/cameras/{id}/photo", get(crate::ptz::photo))
         .route("/cameras/{id}/ptz/presets", post(crate::ptz::create_preset))
         .route(
             "/cameras/{id}/ptz/presets/{token}",
@@ -641,7 +682,7 @@ pub fn router(state: Arc<ApiState>, static_dir: &FsPath) -> Router {
         )
         .route(
             "/ai/captures/{camera}/{day}/{file}",
-            get(crate::replay::picture),
+            get(crate::replay::picture).delete(crate::replay::delete_picture),
         )
         .route("/ai/replay", post(crate::replay::replay))
         .route(
@@ -649,6 +690,17 @@ pub fn router(state: Arc<ApiState>, static_dir: &FsPath) -> Router {
             get(detection::updates).put(detection::set_updates),
         )
         .route("/updates/check", post(detection::check_updates))
+        .route("/updates/install", post(detection::install_update))
+        .route(
+            "/cameras/{id}/timelapses",
+            get(crate::timelapse::timelapses),
+        )
+        .route(
+            "/cameras/{id}/timelapses/{day}",
+            get(crate::timelapse::timelapse)
+                .post(crate::timelapse::make_timelapse)
+                .delete(crate::timelapse::delete_timelapse),
+        )
         .route(
             "/webhooks",
             get(detection::webhooks).put(detection::set_webhooks),
@@ -658,12 +710,25 @@ pub fn router(state: Arc<ApiState>, static_dir: &FsPath) -> Router {
         .route("/backup/inspect", post(crate::backup::inspect))
         .route("/backup/restore", post(crate::backup::restore))
         .route(
+            "/backup/auto",
+            get(crate::backup::auto).put(crate::backup::set_auto),
+        )
+        .route("/backup/auto/run", post(crate::backup::run_auto))
+        .route(
             "/protected",
             get(crate::protect::list).post(crate::protect::protect),
         )
         .route(
             "/protected/{id}",
             axum::routing::delete(crate::protect::unprotect),
+        )
+        .route(
+            "/bookmarks",
+            get(crate::bookmarks::list).post(crate::bookmarks::add),
+        )
+        .route(
+            "/bookmarks/{id}",
+            axum::routing::delete(crate::bookmarks::remove),
         )
         .route("/logs", get(detection::logs))
         .route(
@@ -675,6 +740,22 @@ pub fn router(state: Arc<ApiState>, static_dir: &FsPath) -> Router {
         .route("/auth/logout", post(auth::logout))
         .route("/auth/setup", post(auth::setup))
         .route("/auth/password", axum::routing::put(auth::change_password))
+        .route("/auth/totp", get(crate::account::totp_status))
+        .route("/auth/totp/setup", post(crate::account::totp_setup))
+        .route("/auth/totp/enable", post(crate::account::totp_enable))
+        .route("/auth/totp/disable", post(crate::account::totp_disable))
+        .route(
+            "/auth/tokens",
+            get(crate::account::tokens).post(crate::account::create_token),
+        )
+        .route(
+            "/auth/tokens/{id}",
+            axum::routing::delete(crate::account::delete_token),
+        )
+        .route(
+            "/users/{name}/totp",
+            axum::routing::delete(crate::account::remove_user_totp),
+        )
         .route("/users", get(auth::users).post(auth::create_user))
         .route(
             "/users/{name}",

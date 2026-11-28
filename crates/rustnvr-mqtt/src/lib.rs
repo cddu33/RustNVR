@@ -21,6 +21,8 @@
 //! | `<p>/<camera>/audio/set` | `ON` / `OFF` (command) | — |
 //! | `<p>/<camera>/active` | `ON` / `OFF` (camera running, not paused) | yes |
 //! | `<p>/<camera>/active/set` | `ON` / `OFF` (command: resume / pause until restart) | — |
+//! | `<p>/<camera>/notifications` | `ON` / `OFF` (notifications of its detections sent) | yes |
+//! | `<p>/<camera>/notifications/set` | `ON` / `OFF` (command) | — |
 //! | `<p>/<camera>/person` | `ON` / `OFF` (person recognized, optional AI) | yes |
 //! | `<p>/<camera>/snapshot` | JPEG of the last event | yes |
 //! | `<p>/<camera>/<object>/snapshot` | JPEG of the last recognized object of that kind (`person`, `car`…), boxes drawn | yes |
@@ -30,6 +32,7 @@
 //! | `<p>/<camera>/line/<line>/present` | who is inside (lines counting the presence) | yes |
 //! | `<p>/<camera>/line/<line>/presence/reset` | any payload (command): count from zero again | — |
 //! | `<p>/<camera>/ptz/preset/set` | name of a PTZ preset (command): the motorised camera goes there | — |
+//! | `<p>/<camera>/ptz/move` | `left`, `right`, `up`, `down`, `zoom_in` or `zoom_out` (command): a short move of the motorised camera | — |
 //! | `<p>/detection` | `ON` / `OFF` (motion detection running, not paused) | yes |
 //! | `<p>/detection/set` | `ON` / `OFF` (command): resumes or pauses detection on every camera | — |
 //! | `<p>/cameras_online` | number | yes |
@@ -108,6 +111,8 @@ pub struct CameraView {
     pub audio_enabled: bool,
     /// Enabled and not paused (the « Caméra active » switch).
     pub active: bool,
+    /// Notifications of its detections are sent (webhooks).
+    pub notifications: bool,
     /// An ONVIF port is set: the camera can be restarted from MQTT.
     pub onvif: bool,
     /// Films in night vision, once known.
@@ -121,6 +126,73 @@ pub struct CameraView {
     pub presence: Vec<(String, u64)>,
     /// Names of the PTZ presets of a motorised camera (empty: no selector).
     pub ptz_presets: Vec<String>,
+    /// A motorised camera (it answered in ONVIF PTZ): move buttons.
+    pub ptz: bool,
+}
+
+/// A short move of a motorised camera (Home Assistant buttons).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PtzStep {
+    /// Turns left.
+    Left,
+    /// Turns right.
+    Right,
+    /// Tilts up.
+    Up,
+    /// Tilts down.
+    Down,
+    /// Zooms in.
+    ZoomIn,
+    /// Zooms out.
+    ZoomOut,
+}
+
+impl PtzStep {
+    /// Every step: payload, entity key, name and icon of its button.
+    pub(crate) const ALL: [(PtzStep, &'static str, &'static str, &'static str); 6] = [
+        (PtzStep::Left, "left", "PTZ gauche", "mdi:arrow-left-bold"),
+        (
+            PtzStep::Right,
+            "right",
+            "PTZ droite",
+            "mdi:arrow-right-bold",
+        ),
+        (PtzStep::Up, "up", "PTZ haut", "mdi:arrow-up-bold"),
+        (PtzStep::Down, "down", "PTZ bas", "mdi:arrow-down-bold"),
+        (
+            PtzStep::ZoomIn,
+            "zoom_in",
+            "PTZ zoom avant",
+            "mdi:magnify-plus",
+        ),
+        (
+            PtzStep::ZoomOut,
+            "zoom_out",
+            "PTZ zoom arrière",
+            "mdi:magnify-minus",
+        ),
+    ];
+
+    /// The step named by a `<p>/<camera>/ptz/move` payload.
+    pub fn parse(payload: &[u8]) -> Option<Self> {
+        let text = std::str::from_utf8(payload).ok()?.trim();
+        Self::ALL
+            .iter()
+            .find(|(_, key, _, _)| key.eq_ignore_ascii_case(text))
+            .map(|(step, _, _, _)| *step)
+    }
+
+    /// Pan, tilt and zoom speeds of the step (-1..1).
+    pub fn velocity(self) -> (f32, f32, f32) {
+        match self {
+            PtzStep::Left => (-0.5, 0.0, 0.0),
+            PtzStep::Right => (0.5, 0.0, 0.0),
+            PtzStep::Up => (0.0, 0.5, 0.0),
+            PtzStep::Down => (0.0, -0.5, 0.0),
+            PtzStep::ZoomIn => (0.0, 0.0, 0.5),
+            PtzStep::ZoomOut => (0.0, 0.0, -0.5),
+        }
+    }
 }
 
 /// The record of a camera, for the Home Assistant device.
@@ -177,11 +249,20 @@ pub trait NvrView: Send + Sync + 'static {
         camera: CameraId,
         active: bool,
     ) -> BoxFuture<'_, Result<(), String>>;
+    /// Sends the notifications of the detections of a camera, or mutes them
+    /// (command from MQTT).
+    fn set_notifications(
+        &self,
+        camera: CameraId,
+        enabled: bool,
+    ) -> BoxFuture<'_, Result<(), String>>;
     /// Starts the presence count of the line of `camera` whose topic level
     /// is `label` again from zero (command from MQTT).
     fn reset_presence(&self, camera: CameraId, label: String) -> BoxFuture<'_, Result<(), String>>;
     /// Sends a motorised camera to its preset named `name` (command from MQTT).
     fn ptz_goto(&self, camera: CameraId, name: String) -> BoxFuture<'_, Result<(), String>>;
+    /// Moves a motorised camera a little (command from MQTT).
+    fn ptz_step(&self, camera: CameraId, step: PtzStep) -> BoxFuture<'_, Result<(), String>>;
     /// Records `camera` all the time, on motion, or not at all (`None`)
     /// (command from MQTT).
     fn set_record_mode(
@@ -340,6 +421,7 @@ pub fn spawn_mqtt(
         announced: HashSet::new(),
         presence_labels: HashMap::new(),
         ptz_announced: HashSet::new(),
+        ptz_moves_announced: HashSet::new(),
         persons: HashSet::new(),
         dropped: 0,
     };
@@ -426,13 +508,16 @@ impl Topics {
     }
 
     /// Camera and switch of a `<p>/<camera>/motion_detection/set`,
-    /// `<p>/<camera>/audio/set` or `<p>/<camera>/active/set` topic.
+    /// `<p>/<camera>/audio/set`, `<p>/<camera>/active/set` or
+    /// `<p>/<camera>/notifications/set` topic.
     fn command(&self, topic: &str) -> Option<(CameraId, Switch)> {
         let rest = topic.strip_prefix(&self.prefix)?.strip_prefix('/')?;
         let (cam, switch) = if let Some(cam) = rest.strip_suffix("/motion_detection/set") {
             (cam, Switch::Motion)
         } else if let Some(cam) = rest.strip_suffix("/active/set") {
             (cam, Switch::Active)
+        } else if let Some(cam) = rest.strip_suffix("/notifications/set") {
+            (cam, Switch::Notifications)
         } else {
             (rest.strip_suffix("/audio/set")?, Switch::Audio)
         };
@@ -446,6 +531,7 @@ enum Switch {
     Motion,
     Audio,
     Active,
+    Notifications,
 }
 
 fn on_off(v: bool) -> &'static str {
@@ -534,6 +620,12 @@ fn event_json(e: &DetectionEvent) -> String {
             if let Some(z) = &o.zone {
                 v["zone"] = z.as_str().into();
             }
+            if let Some(p) = &o.plate {
+                v["plate"] = p.as_str().into();
+            }
+            if let Some(owner) = &o.plate_owner {
+                v["plate_owner"] = owner.as_str().into();
+            }
             v
         })
         .collect();
@@ -565,6 +657,8 @@ struct Client {
     presence_labels: HashMap<CameraId, Vec<String>>,
     /// Cameras whose PTZ preset selector is announced.
     ptz_announced: HashSet<CameraId>,
+    /// Cameras whose PTZ move buttons are announced.
+    ptz_moves_announced: HashSet<CameraId>,
     /// Messages dropped because the queue was full (logged once per burst).
     dropped: u64,
 }
@@ -609,6 +703,7 @@ impl Client {
             (t.camera(&c.id, "record_mode"), record_mode_name(c)),
             (t.camera(&c.id, "audio"), on_off(c.audio_enabled)),
             (t.camera(&c.id, "active"), on_off(c.active)),
+            (t.camera(&c.id, "notifications"), on_off(c.notifications)),
         ];
         for (topic, payload) in msgs {
             self.publish(topic, true, payload);
@@ -626,12 +721,25 @@ impl Client {
         self.publish_ptz(c);
     }
 
-    /// Announces the PTZ preset selector of `c` (its presets as options), or
-    /// removes it when the camera has none.
+    /// Announces the PTZ preset selector of `c` (its presets as options) and
+    /// its move buttons, or removes them when the camera has none.
     fn publish_ptz(&mut self, c: &CameraView) {
         let Some(prefix) = self.settings.discovery_prefix.clone() else {
             return;
         };
+        if c.ptz {
+            for (topic, payload) in
+                discovery::ptz_move_configs(&prefix, &self.settings.client_id, &self.topics, c)
+            {
+                self.publish(topic, true, payload);
+            }
+            self.ptz_moves_announced.insert(c.id.clone());
+        } else if self.ptz_moves_announced.remove(&c.id) {
+            for topic in discovery::ptz_move_config_topics(&prefix, &self.settings.client_id, &c.id)
+            {
+                self.publish(topic, true, Vec::new());
+            }
+        }
         if c.ptz_presets.is_empty() {
             if self.ptz_announced.remove(&c.id) {
                 let topic = discovery::ptz_config_topic(&prefix, &self.settings.client_id, &c.id);
@@ -695,6 +803,13 @@ impl Client {
             let topic = discovery::ptz_config_topic(&prefix, &self.settings.client_id, id);
             self.publish(topic, true, Vec::new());
         }
+        if self.ptz_moves_announced.remove(id)
+            && let Some(prefix) = self.settings.discovery_prefix.clone()
+        {
+            for topic in discovery::ptz_move_config_topics(&prefix, &self.settings.client_id, id) {
+                self.publish(topic, true, Vec::new());
+            }
+        }
         for label in self.presence_labels.remove(id).unwrap_or_default() {
             if let Some(prefix) = self.settings.discovery_prefix.clone() {
                 for topic in
@@ -721,6 +836,7 @@ impl Client {
             "capture",
             "audio",
             "active",
+            "notifications",
             "night",
             "person",
         ] {
@@ -784,6 +900,8 @@ impl Client {
                 self.publish(topic, true, on_off(c.audio_enabled));
                 let topic = self.topics.camera(&c.id, "active");
                 self.publish(topic, true, on_off(c.active));
+                let topic = self.topics.camera(&c.id, "notifications");
+                self.publish(topic, true, on_off(c.notifications));
                 if let Some(night) = c.night {
                     let topic = self.topics.camera(&c.id, "night");
                     self.publish(topic, true, on_off(night));
@@ -832,8 +950,10 @@ impl Client {
             "motion_detection/set",
             "audio/set",
             "active/set",
+            "notifications/set",
             "line/+/presence/reset",
             "ptz/preset/set",
+            "ptz/move",
             "record_mode/set",
             "event/create",
             "capture/take",
@@ -916,6 +1036,19 @@ impl Client {
             });
             return;
         }
+        if let Some(camera) = self.topics.camera_command(topic, "ptz/move") {
+            let Some(step) = PtzStep::parse(payload) else {
+                tracing::warn!(%camera, "MQTT: ignored PTZ move (expected left, right, up, down, zoom_in or zoom_out)");
+                return;
+            };
+            let view = self.view.clone();
+            tokio::spawn(async move {
+                if let Err(e) = view.ptz_step(camera.clone(), step).await {
+                    tracing::warn!(%camera, ?step, error = %e, "MQTT: PTZ move failed");
+                }
+            });
+            return;
+        }
         if let Some(camera) = self.topics.ptz_preset(topic) {
             let name = String::from_utf8_lossy(payload).trim().to_owned();
             let view = self.view.clone();
@@ -949,6 +1082,7 @@ impl Client {
                 Switch::Motion => view.set_motion_enabled(camera.clone(), enabled).await,
                 Switch::Audio => view.set_audio_enabled(camera.clone(), enabled).await,
                 Switch::Active => view.set_camera_active(camera.clone(), enabled).await,
+                Switch::Notifications => view.set_notifications(camera.clone(), enabled).await,
             };
             if let Err(e) = result {
                 tracing::warn!(%camera, ?switch, error = %e, "MQTT: command failed");
@@ -1039,9 +1173,16 @@ impl Client {
                 self.publish(topic, true, present.to_string());
             }
             NvrEvent::StorageState { .. } => self.publish_system().await,
+            // A journey between cameras, once ended: `<p>/journey`.
+            NvrEvent::Journey(j) if j.ended => {
+                let topic = self.topics.system("journey");
+                self.publish(topic, false, journey_json(&j).to_string());
+            }
             NvrEvent::StreamState { .. }
             | NvrEvent::SegmentFinished(_)
-            | NvrEvent::RecorderError { .. } => {}
+            | NvrEvent::RecorderError { .. }
+            | NvrEvent::PictureState { .. }
+            | NvrEvent::Journey(_) => {}
         }
     }
 
@@ -1111,9 +1252,47 @@ impl Client {
     }
 }
 
+/// JSON of an ended journey between cameras (`<p>/journey`).
+fn journey_json(j: &rustnvr_core::journey::JourneyUpdate) -> serde_json::Value {
+    serde_json::json!({
+        "id": j.id,
+        "label": j.label,
+        "direction": j.direction,
+        "cameras": j.steps.iter().map(|s| s.camera.as_str()).collect::<Vec<_>>(),
+        "events": j.steps.iter().map(|s| s.event).collect::<Vec<_>>(),
+        "start_ms": j.steps.first().map(|s| s.start_ms),
+        "end_ms": j.steps.iter().filter_map(|s| s.end_ms).max(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn journey_json_lists_the_cameras() {
+        use rustnvr_core::journey::{JourneyDirection, JourneyStep, JourneyUpdate};
+        let step = |event: i64, camera: &str, start_ms: i64| JourneyStep {
+            event,
+            camera: CameraId::new(camera).expect("id"),
+            start_ms,
+            end_ms: Some(start_ms + 4_000),
+        };
+        let j = JourneyUpdate {
+            id: 7,
+            label: "person".into(),
+            steps: vec![step(7, "sonnette", 1_000), step(9, "entree", 8_000)],
+            direction: Some(JourneyDirection::Arrival),
+            ended: true,
+        };
+        let v = journey_json(&j);
+        assert_eq!(v["cameras"], serde_json::json!(["sonnette", "entree"]));
+        assert_eq!(v["direction"], "arrival");
+        assert_eq!(
+            (v["start_ms"].as_i64(), v["end_ms"].as_i64()),
+            (Some(1_000), Some(12_000))
+        );
+    }
 
     #[test]
     fn object_kinds_make_safe_topic_levels() {
@@ -1139,7 +1318,10 @@ mod tests {
                 score: 0.87,
                 bbox: Some([0.25, 0.25, 0.5, 0.75]),
                 zone: Some("Allée".into()),
+                plate: None,
+                plate_owner: None,
             }],
+            journey: None,
         };
         assert_eq!(
             event_json(&e),
@@ -1173,6 +1355,15 @@ mod tests {
         assert!(t.ptz_preset("home/nvr/garage/audio/set").is_none());
         assert!(t.ptz_preset("home/nvr/ptz/preset/set").is_none());
         assert_eq!(
+            t.camera_command("home/nvr/garage/ptz/move", "ptz/move")
+                .map(|c| c.to_string()),
+            Some("garage".to_owned())
+        );
+        assert_eq!(PtzStep::parse(b"left"), Some(PtzStep::Left));
+        assert_eq!(PtzStep::parse(b" ZOOM_IN\n"), Some(PtzStep::ZoomIn));
+        assert_eq!(PtzStep::parse(b"sideways"), None);
+        assert_eq!(PtzStep::Down.velocity(), (0.0, -0.5, 0.0));
+        assert_eq!(
             t.camera_command("home/nvr/garage/event/create", "event/create")
                 .map(|c| c.to_string()),
             Some("garage".to_owned())
@@ -1198,6 +1389,11 @@ mod tests {
             parse("home/nvr/jardin/active/set"),
             Some(("jardin".into(), Switch::Active))
         );
+        assert_eq!(
+            parse("home/nvr/jardin/notifications/set"),
+            Some(("jardin".into(), Switch::Notifications))
+        );
+        assert!(parse("home/nvr/jardin/notifications").is_none());
         assert!(parse("home/nvr/jardin/motion").is_none());
         assert!(parse("home/nvr/jardin/audio").is_none());
         assert!(parse("home/nvr/jardin/active").is_none());
@@ -1235,12 +1431,14 @@ mod tests {
             motion_active: false,
             audio_enabled: false,
             active: true,
+            notifications: true,
             onvif: false,
             night: None,
             device: None,
             person_detection: false,
             presence: Vec::new(),
             ptz_presets: Vec::new(),
+            ptz: false,
         };
         assert_eq!(record_mode_name(&cam), "Sur mouvement");
         cam.recording = false;

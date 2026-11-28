@@ -5,7 +5,237 @@ précautions) sont sur la page de chaque
 [release](https://github.com/Guiyomee/RustNVR/releases). Versions
 « calendrier » : année.mois.numéro dans le mois.
 
-## Non publiée
+## 2026.11.11 (2026-11-28)
+
+### Nouveautés
+- **ARM 64 bits** (Raspberry Pi 4 et 5, autres cartes ARM) : une archive
+  `linux-aarch64` pour Debian et Raspberry Pi OS (même `install.sh`), une
+  image Docker pour arm64 en plus d'amd64, et le script Proxmox sur un hôte
+  ARM.
+- **Page Vidéos** : les enregistrements d'une caméra jour par jour, en
+  vignettes (durée, taille, nombre d'événements, cadenas si protégés), à
+  regarder en grand ou à ouvrir dans Lecture.
+- **Supprimer à la main** (administrateurs, avec confirmation) : une
+  corbeille sur chaque vignette au survol, dans Vidéos, Images et
+  Événements, et « Supprimer » (touche Suppr) dans la vidéo ou l'image
+  ouverte. Supprimer un événement garde sa vidéo. Les périodes protégées ne
+  se suppriment pas.
+- **Lecture des plaques d'immatriculation** (facultative, Paramètres →
+  Intelligence artificielle) : quand une voiture, un camion, un bus ou une
+  moto est reconnu, RustNVR lit sa plaque sur une image du flux principal,
+  avec deux petits modèles à télécharger (licence MIT). La plaque s'affiche
+  dans l'événement, part dans MQTT et les webhooks (`{plaque}`), et se
+  cherche dans Événements → « Plaque ». Une plaque n'est gardée que si elle
+  est lue avec une grande confiance. **Plaques connues** : une plaque peut
+  porter un nom (« Voiture de Paul »), affiché avec elle dans l'événement,
+  MQTT (`plate_owner`) et les notifications.
+- **App Home Assistant « RustNVR »** : RustNVR tourne directement dans Home
+  Assistant OS (x86-64), interface dans la barre latérale, enregistrements
+  dans `/media/rustnvr`, MQTT branché tout seul sur Mosquitto (ou sur un
+  autre broker, dans l'onglet Configuration de l'app).
+- **Les apps Home Assistant ont leur propre dépôt**,
+  [RustNVR-HomeAssistant](https://github.com/Guiyomee/RustNVR-HomeAssistant) :
+  « RustNVR » et « RustNVR Proxy ». Pour le Proxy déjà installé : ajoutez ce
+  dépôt, installez « RustNVR Proxy » depuis lui avec les mêmes options, puis
+  désinstallez l'ancienne (sa version 1.2.0 le rappelle).
+
+### Améliorations
+- **Nouvelle apparence** « salle de contrôle » : fonds presque noirs,
+  barre latérale en rail d'icônes, barre du haut avec l'heure, l'état en
+  pastille et les mesures ; boutons, sélection et liens dans le cuivre du
+  logo. Vue d'ensemble réorganisée : caméras en grandes vignettes (nom et
+  badges sur l'image, cadre jaune pendant un mouvement) et activité 24 h à
+  gauche, événements avec filtres (personne, véhicule, animal, mouvement)
+  et stockage à droite.
+- **Couleur au choix** (Paramètres → Général → Couleur) : six couleurs ou
+  une couleur libre, retenue par chaque navigateur et ajustée au thème pour
+  rester lisible.
+- **Sur téléphone** : barre de navigation en bas (Accueil, Événements,
+  Lecture, Plus pour le reste) ; la vue d'ensemble montre une caméra en
+  grand en direct et les autres en petites images (touchez-en une pour
+  l'afficher en grand), puis les événements du jour.
+- **Page Lecture réorganisée** : jour, caméras et boutons (Signet,
+  Protéger, Exporter MP4) sur une ligne ; à côté des vidéos, la liste des
+  événements de la période affichée (un clic fait partir toutes les
+  caméras 5 s avant) ; « Événement suivant » au lieu des segments ; zoom
+  jusqu'à 10 min ; sur téléphone, vidéos sur deux colonnes.
+- Bibliothèques à jour (jiff 1.0, russh-sftp 4, qrcode 0.15, sqlx 0.9.1…).
+
+### Corrections
+- **Image masquée par une main reconnue** : la lumière qui passe entre les
+  doigts rendait l'image floue mais pas uniforme, et l'alerte « image
+  masquée » ne venait jamais. RustNVR regarde maintenant aussi le détail de
+  l'image (la différence entre pixels voisins), qui s'effondre d'un coup.
+- **Le son revient tout seul** quand une caméra s'est connectée sans piste
+  son (caméras EZVIZ qui sortent de veille après RustNVR) : RustNVR vérifie
+  de temps en temps, sans couper l'enregistrement, si la caméra propose de
+  nouveau le son, et se reconnecte dès qu'elle le fait.
+
+### Sécurité
+- Un jeton d'API en lecture seule voit les webhooks sans leurs secrets :
+  l'adresse garde seulement son hôte (`https://discord.com/•••`) et le jeton
+  ntfy ou Telegram est masqué.
+- Le compteur d'échecs de connexion a une taille maximale : une avalanche
+  de noms d'utilisateur inventés ne peut plus remplir la mémoire.
+- Les réponses des serveurs extérieurs (webhooks, IA HTTP, vérification de
+  mise à jour, caméras ONVIF) sont lues avec une taille maximale.
+
+## 2026.11.10 (2026-11-20)
+
+### Licence
+- **RustNVR passe sous la licence PolyForm Noncommercial 1.0.0** (fichier
+  `LICENSE`) : toujours gratuit pour tout usage non commercial (maison,
+  homelab, associations, enseignement), mais un usage commercial (vente,
+  service payant, entreprise, produit) demande l'accord de l'auteur. Les
+  versions jusqu'à la 2026.11.09 restent sous MIT ou Apache 2.0.
+
+### Nouveautés
+- **Double authentification** : en plus du mot de passe, un code à 6
+  chiffres d'une application d'authentification (Google Authenticator,
+  Aegis, 2FAS…), activé par chaque compte dans Paramètres → Utilisateurs,
+  avec 10 codes de secours. Un administrateur peut la retirer d'un compte
+  (téléphone perdu), et `reset-password` aussi.
+- **Jetons d'API** : un script, une tablette ou Home Assistant se connecte
+  avec un jeton (en lecture seule ou complet) au lieu du mot de passe ; la
+  liste montre leur dernière utilisation, on les révoque d'un clic.
+- **Mise à jour en un clic** (Debian, Proxmox) : À propos → Mises à jour →
+  « Mettre à jour vers … ». Un service séparé, en root, télécharge la version,
+  vérifie son empreinte, l'installe et redémarre RustNVR ; la page se
+  recharge toute seule. Ce service est installé par une mise à jour à la
+  main faite avec le `rustnvr-update` de cette version ou d'une plus
+  récente : depuis la 2026.11.09, il en faut donc une seconde, qui
+  réinstalle la version en place (la commande exacte est affichée dans À
+  propos). Sous Docker, les commandes à lancer restent affichées.
+- **Bandeau « mis à jour »** : après une mise à jour (bouton, à la main ou
+  Docker), un bandeau vert « RustNVR a été mis à jour : … → … » s'affiche
+  une fois, avec un lien vers les nouveautés ; la cloche le note aussi.
+- **Time-lapse quotidien** : une case par caméra (onglet Détection) ; chaque
+  nuit, une vidéo d'environ 48 s de la veille (une image par minute, masques
+  appliqués, 720p), gardée 30 jours à côté des enregistrements. Dans
+  l'onglet Enregistrements de la caméra : lecture, téléchargement,
+  « Préparer » pour un autre jour, l'avancement dans la liste (« En
+  attente », « En préparation… 42 % » avec une barre), un bouton pour
+  l'arrêter et un autre pour supprimer une vidéo faite.
+- **Trajets entre caméras** (Paramètres → Trajets) : on indique quelle
+  caméra peut suivre quelle autre (Sonnette → Entrée → Salon, avec un délai
+  maximal). Quand l'IA reconnaît la même sorte d'objet sur une caméra puis
+  sur la suivante (même si elle reconnaît la personne plus tard sur la
+  première), les événements forment un seul trajet : une seule carte
+  dans Événements, relue caméras côte à côte dans Lecture. Il faut l'IA.
+  Au choix pour chaque notification (« Regrouper les trajets ») : la
+  première caméra prévient, les suivantes se taisent, et un seul message
+  résume le trajet à la fin, avec sa vidéo (les caméras à la suite, bandeau
+  « caméra · heure », avec le son des caméras qui en ont) ; il part dès qu'une des caméras du trajet n'a pas
+  ses notifications coupées. MQTT : `<préfixe>/journey`. Un bouton « Exporter »
+  fait un seul MP4 du trajet.
+- **Photo pleine résolution de la caméra** (au choix, onglet Détection) :
+  l'image des événements (vignette, IA, notifications, images gardées) est
+  demandée à la caméra elle-même par ONVIF, en pleine définition (1280 px,
+  1920 px ou taille d'origine, au choix ; masques appliqués), au lieu d'une
+  image du sous-flux. Si la
+  caméra ne la donne pas en 3 s, l'image habituelle est prise. Un bouton
+  « Essayer » montre la photo, sa taille et son temps. Il faut le port
+  ONVIF de la caméra.
+- **L'IA continue de regarder pendant un mouvement long** : pluie, vent ou
+  phares peuvent faire durer un mouvement de longues minutes ; elle ne
+  s'arrête plus après les premières images, mais en analyse une toutes les
+  30 s tant qu'il dure (réglable : 30 s, 1 min ou plus du tout, Paramètres
+  → Intelligence artificielle). Quelqu'un qui passe pendant ce temps est
+  reconnu : alerte « personne » et trajet.
+- **Image figée ou masquée** : une caméra qui envoie encore son flux mais
+  dont l'image ne change plus depuis 5 min (caméra bloquée), ou devenue
+  d'un coup uniforme depuis 1 min (objectif couvert, caméra masquée,
+  lumière éteinte), est signalée comme une caméra hors ligne (notification
+  « Caméra », badge sur la fiche), puis « rétablie ». La nuit qui tombe
+  n'est pas signalée. Vu par la détection de mouvement, pendant qu'elle
+  tourne ; une case par caméra pour s'en passer (onglet Détection).
+- **IA en panne** : un nouveau type de notification prévient quand la
+  reconnaissance d'objets échoue 3 fois de suite (serveur d'IA arrêté,
+  modèle illisible), puis quand elle remarche ; Paramètres → Intelligence
+  artificielle affiche aussi les échecs. À cocher dans chaque webhook.
+- **Sauvegarde automatique** (Paramètres → Sauvegarde) : la sauvegarde
+  chiffrée de la configuration, faite toute seule chaque jour, semaine…
+  dans le dossier `.rustnvr-backups` du stockage choisi (le NAS de
+  préférence), en gardant les dernières ; un bouton « Sauvegarder
+  maintenant ». La phrase secrète est enregistrée sur le serveur.
+- La sauvegarde de configuration garde aussi les flèches des trajets et
+  les réglages du mur, et les réglages de la sauvegarde automatique.
+- La base de données est migrée au premier démarrage : une version plus
+  ancienne ne pourra plus la rouvrir.
+
+### Corrections
+- Time-lapse : avec FFmpeg 6.1 (Ubuntu 24.04), la vidéo d'une journée
+  durait une vingtaine de minutes au lieu d'environ 48 s, chaque image
+  répétée 30 fois. Le débit est maintenant fixé dans le filtre : 48 s avec
+  FFmpeg 5.1, 6.1 et 7.1.
+
+### Améliorations
+- Sécurité : bibliothèque `url` mise à jour (2.5.9, RUSTSEC-2026-0592,
+  dépassement de pile sur des adresses `blob:` imbriquées ; pas exploitable
+  dans RustNVR, qui n'utilise pas la fonction concernée).
+- **IA intégrée 2 à 4 fois plus rapide** : la reconnaissance d'objets tourne
+  avec **ONNX Runtime** (bibliothèque officielle de Microsoft, livrée dans
+  l'archive Debian / Proxmox) au lieu de tract, sur le même processeur et
+  avec les mêmes résultats : YOLOX-m passe de 1,25 s à 0,31 s par image sur
+  un i5-6500. Paramètres → IA indique le moteur (« CPU · ONNX Runtime »).
+  Sans la bibliothèque (image Docker pour l'instant), rien ne change : tract
+  reste utilisé. Elle prend les cœurs que RustNVR a le droit d'utiliser
+  (limite d'un conteneur ou d'un LXC comprise : 0,8 s avec 2 cœurs, 0,3 s
+  avec 4) ; `RUSTNVR_AI_THREADS` en fixe le nombre (par exemple pour laisser
+  un cœur libre sur un Raspberry Pi).
+- Le journal note chaque notification envoyée (webhook, type de message,
+  titre, réponse du serveur), pas seulement les échecs : on peut vérifier
+  après coup qu'une notification est bien partie. Jamais l'adresse du
+  webhook.
+
+## 2026.11.09 (2026-11-18)
+
+### Nouveautés
+- **Couper les notifications d'une caméra** sans toucher à son
+  enregistrement : fiche de la caméra → Détection → « Envoyer les
+  notifications de cette caméra », ou l'interrupteur « Notifications » de la
+  caméra dans Home Assistant. Une automatisation peut ainsi couper le garage
+  quand quelqu'un est à la maison et garder la sonnette. Les pannes sont
+  toujours signalées.
+- **Mur d'écrans** : toucher une caméra l'affiche seule, en grand et avec son
+  son ; la toucher encore, Échap ou « retour » ramène au mur. Merci
+  Warrior1300 pour l'idée !
+- **Mur d'écrans, réglage général** : les caméras affichées, le nombre par
+  ligne et l'agrandissement (bouton ⚙ du mur) sont maintenant gardés sur le
+  serveur et valent pour tous les écrans, le panneau Home Assistant compris.
+  Un administrateur les change ; une adresse avec ses propres réglages (favori
+  d'une tablette) les garde pour cet écran. La base de données est migrée au
+  premier démarrage : une version plus ancienne ne pourra plus la rouvrir.
+- **Page d'accueil au choix** (Paramètres → Général) : un navigateur peut
+  ouvrir RustNVR directement sur le mur d'écrans, les événements, les images
+  ou la lecture, par exemple pour un écran réservé au mur. Le choix est
+  gardé par ce navigateur ; le menu « Vue d'ensemble » y mène toujours.
+- **App Home Assistant « RustNVR Proxy » 1.1.0** (publiée à part le
+  2026-11-17, elle marche avec la 2026.11.08) : option `page` pour la
+  page ouverte par le panneau, et panneau visible aussi par les comptes Home
+  Assistant qui ne sont pas administrateurs. L'app ne l'ouvre que si RustNVR
+  demande une connexion : chacun a les droits de son compte RustNVR (par
+  exemple « lecteur »). Option `users` pour n'autoriser que certains comptes.
+  **Si RustNVR n'a aucun compte**, le panneau reste fermé après la mise à
+  jour de l'app, le temps d'en créer un.
+
+### Corrections
+- **Page Stockage** : la carte « Disque des enregistrements » montrait le
+  disque du dossier local même quand les caméras enregistrent sur un NAS
+  par défaut (par exemple 643 Go de vidéos sur un disque de 7,8 Go). Elle
+  montre maintenant le point de stockage par défaut, comme la vue
+  d'ensemble : son disque, ses vidéos et son autonomie.
+- **TP-Link Tapo C200 (ancienne version)** : son flux H.264 contient des
+  zéros que la norme interdit ; RustNVR coupait la session toutes les
+  quelques secondes (« invalid sequence 00 00 00 21 »), d'où des segments de
+  4 à 8 s et des trous. Ces zéros sont maintenant gardés tels quels, comme le
+  fait FFmpeg (copie corrigée de Retina dans `crates/retina`, voir
+  `PATCH.md`). Merci stefsec pour l'analyse !
+- **Son à travers go2rtc** : go2rtc donne un nouvel identifiant de session à
+  chaque piste ; RustNVR refusait la piste audio (« session id changed »). Il
+  garde maintenant le premier, comme FFmpeg.
+
+## 2026.11.08 (2026-11-13)
 
 ### Nouveautés
 - **Interface dans Home Assistant** (ingress) : RustNVR s'affiche dans la
@@ -14,9 +244,50 @@ précautions) sont sur la page de chaque
   RustNVR lit le préfixe `X-Ingress-Path` et l'applique à ses fichiers, à
   son API et à ses liens, et accepte d'être affiché dans une page de Home
   Assistant (même origine seulement). Voir
-  [Home Assistant](docs/HOME_ASSISTANT.md#interface-dans-home-assistant).
+  [le wiki](https://github.com/Guiyomee/RustNVR/wiki/FR-Home-Assistant).
+  Merci cddu33 (#11) !
+- **IA plus exigeante quand la caméra est en vision nocturne** (Paramètres →
+  IA → « Plus exigeante la nuit ») : au lieu d'heures fixes, le seuil de nuit
+  suit chaque caméra dès qu'elle passe en noir et blanc, y compris un jour
+  sombre ou dans un garage.
+- **Flèches PTZ dans Home Assistant** : boutons « PTZ gauche / droite / haut
+  / bas / zoom avant / zoom arrière » pour chaque caméra motorisée, à mettre
+  sur un tableau de bord ou dans une automatisation (« tourne vers le portail
+  quand on sonne »), en plus du choix des positions enregistrées.
+- **Ordre des caméras commun à tous les appareils** : l'ordre choisi en
+  glissant les vignettes de la vue d'ensemble est gardé par RustNVR, et non
+  plus par chaque navigateur ; ordinateur, téléphone et tous les comptes le
+  retrouvent, sur toutes les pages. Seuls les administrateurs le changent ;
+  l'ordre déjà choisi dans votre navigateur est repris. Le nombre de
+  caméras par ligne reste propre à chaque appareil.
+- **Vidéo dans les notifications** (Paramètres → Webhooks, Discord, ntfy et
+  Telegram : « Envoyer aussi une courte vidéo ») : quelques secondes de
+  l'événement (de 2 s avant à 15 s au plus), en second message environ une
+  minute après, le temps que l'enregistrement soit fini ; légère (H.264,
+  480 lignes) et masques de confidentialité compris.
+- **Recherche dans les événements** : jusqu'à 30 jours d'un coup, par
+  objet reconnu et par zone (choisissez une caméra pour filtrer ses zones),
+  la recherche étant faite par RustNVR. Sur la timeline, les événements avec
+  un objet reconnu sont marqués en vert et nommés (« Personne »), et leur
+  vignette s'affiche au survol.
+- **Programmation horaire** : la détection d'une caméra (onglet Détection →
+  « Programmation ») et les notifications d'un webhook ne fonctionnent que
+  les jours et aux heures choisis (par exemple la nuit, ou le week-end). En
+  dehors, pas d'événement ni de notification, et une caméra « sur
+  mouvement » n'enregistre pas, et la détection s'arrête (aucun calcul) ;
+  l'enregistrement continu et les pannes ne changent pas.
+- **Signets sur la timeline** (Lecture → « Signet ») : notez un moment
+  (« livraison colis ») ; il apparaît sur la timeline et dans la liste
+  « Signets du jour », d'où « Lire » y revient, sur tous les appareils.
 
 ### Corrections
+- **Coupure du NAS** : le segment en cours quand le NAS tombe n'est plus
+  perdu. Ses dernières secondes continuent sur le disque local, et ce qui
+  était déjà sur le NAS est récupéré quelques minutes après son retour, sans
+  attendre le prochain redémarrage de RustNVR.
+- **Arrêt brutal** (coupure de courant, plantage) : un événement en cours se
+  termine au dernier moment où RustNVR tournait (à 15 s près), et non plus à
+  son début (durée nulle).
 - La lecture d'une période (playlist HLS) désigne ses fichiers par des
   adresses relatives : elle fonctionne aussi derrière un préfixe.
 - Derrière un proxy en HTTP (Home Assistant sur `http://…:8123` avec

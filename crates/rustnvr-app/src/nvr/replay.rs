@@ -98,11 +98,16 @@ pub(super) async fn delete(
     shared: &Shared,
     camera: String,
     day: String,
+    file: Option<String>,
 ) -> Result<usize, ControlError> {
     let root = root(shared)?;
-    let (c, d) = (camera.clone(), day.clone());
-    let removed = blocking(move || captures::delete_day(&root, &c, &d)).await?;
-    info!(%camera, day, pictures = removed, "kept pictures deleted");
+    let (c, d, f) = (camera.clone(), day.clone(), file.clone());
+    let removed = blocking(move || match f {
+        Some(f) => captures::delete_one(&root, &c, &d, &f).map(|()| 1),
+        None => captures::delete_day(&root, &c, &d),
+    })
+    .await?;
+    info!(%camera, day, file = file.as_deref().unwrap_or("all"), pictures = removed, "kept pictures deleted");
     Ok(removed)
 }
 
@@ -168,8 +173,9 @@ pub(super) async fn replay(
         let (r, c, d, f) = (root.clone(), camera.clone(), day.clone(), file.clone());
         let jpeg = blocking(move || captures::read(&r, &c, &d, &f)).await?;
         let started = std::time::Instant::now();
+        // A kept picture is from the past: the night follows the hours.
         let found = ai
-            .analyze(&jpeg)
+            .analyze(&jpeg, None)
             .await
             .map_err(|e| ControlError::Internal(format!("reconnaissance : {e}")))?;
         let ms = started.elapsed().as_millis() as u64;
@@ -204,6 +210,8 @@ mod tests {
             score: 0.8,
             bbox: Some(bbox),
             zone: None,
+            plate: None,
+            plate_owner: None,
         }
     }
 

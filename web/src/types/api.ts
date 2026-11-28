@@ -16,6 +16,10 @@ export interface Capabilities {
   recordings: boolean
   export: boolean
   protect: boolean
+  /** Bookmarks on the timeline (`/bookmarks`). */
+  bookmarks: boolean
+  /** Journeys between cameras (`/journeys`). */
+  journeys: boolean
   retention: boolean
   settings_write: boolean
   mqtt: boolean
@@ -178,6 +182,8 @@ export interface Camera {
 /** Motion detection state of a camera. */
 export interface MotionState {
   enabled: boolean
+  /** Enabled, but outside the ranges of its schedule now: nothing analysed until the next range. */
+  off_schedule?: boolean
   /** Detection paused on every camera (Home Assistant switch, `PUT /detection/pause`): nothing is analysed, the settings stay. */
   paused: boolean
   /** Pictures are being analysed. */
@@ -186,6 +192,8 @@ export interface MotionState {
   active: boolean
   /** Last decoder failure. */
   error: string | null
+  /** What is wrong with the picture while the stream flows: `frozen` (the same picture for 5 min) or `covered` (uniform at once for 1 min). */
+  picture?: 'frozen' | 'covered' | null
 }
 
 /** Polygon in picture fractions (0..1). */
@@ -210,6 +218,46 @@ export interface MotionSettings {
   masks?: PrivacyMask[]
   /** Lines whose crossings are counted. */
   lines?: CrossingLine[]
+  /** When motion and crossings count (and « on motion » recording records); empty or absent: all the time. */
+  schedule?: TimeRange[]
+  /** No notification of its detections (webhooks); events, recording and MQTT go on. Absent: false. */
+  mute_notifications?: boolean
+  /** A time-lapse of every day, made the next night. Absent: false. */
+  timelapse?: boolean
+  /** Event pictures are the photo the camera gives through ONVIF (`GET /cameras/{id}/photo` tries it), the usual picture when it fails. Absent: false. */
+  camera_photo?: boolean
+  /** Widest camera photo kept: 1280, 1920 or 0 for the camera's own size. Absent: 1920. */
+  camera_photo_width?: number
+  /** No report of a frozen or covered picture for this camera. Absent: false. */
+  no_picture_check?: boolean
+}
+
+/** GET /api/v1/cameras/{id}/timelapses: one item, newest first. */
+export interface Timelapse {
+  /** Local day of the server, `YYYY-MM-DD`. */
+  day: string
+  /** `ready`, or on its way: `waiting`, `making`, `failed` (absent before 2026.11.11: ready). */
+  state?: 'ready' | 'waiting' | 'making' | 'failed'
+  /** 0 while it is not ready. */
+  bytes: number
+  /** Storage destination holding it (empty while it is not ready). */
+  destination: string
+  /** How far it is made, 0 to 100 (`making`). */
+  percent?: number
+  /** Why it could not be made (`failed`). */
+  error?: string
+}
+
+/**
+ * Some days of the week, from one time to another (local time of the
+ * server, `HH:MM`). `to` earlier than `from`: until `to` the next day;
+ * equal: the whole day.
+ */
+export interface TimeRange {
+  /** Days the range starts on, 1 (Monday) to 7 (Sunday); empty: every day. */
+  days: number[]
+  from: string
+  to: string
 }
 
 /** A line whose crossings are counted; `forward`: from the left of `a → b` to its right (the arrow). */
@@ -262,10 +310,28 @@ export interface AiSettings {
   timeout_seconds: number
   max_pictures: number
   interval_seconds: number
+  /** Then one picture every so many seconds while the event lasts and nothing is recognized; 0: no more. Absent (older server): 0. */
+  watch_seconds?: number
   /** Keep every analysed picture in the default destination, to replay the AI on them. */
   keep_pictures?: boolean
-  /** A higher confidence at night (local time of the server, `HH:MM`, across midnight when `from` is later). */
-  night?: { min_score: number; from: string; to: string } | null
+  /** Read the plate of the vehicles recognized (built-in plate models, on a picture of the main stream). Absent (older server): off. */
+  plates?: boolean
+  /**
+   * A higher confidence at night: from `from` to `to` (local time of the
+   * server, `HH:MM`, across midnight when `from` is later), or with
+   * `when: 'night_vision'` while the camera films in night vision (the hours
+   * while that is not known yet).
+   */
+  night?: { min_score: number; when?: 'hours' | 'night_vision'; from: string; to: string } | null
+  /** Plates known by their owner; absent: none. */
+  known_plates?: KnownPlate[]
+}
+
+/** A license plate known by its owner (`ai.known_plates`). */
+export interface KnownPlate {
+  /** `AB-123-CD`: separators and case do not matter. */
+  plate: string
+  name: string
 }
 
 /** GET /api/v1/ai. */
@@ -277,11 +343,17 @@ export interface AiView {
   device?: string | null
   /** Why the configured provider is not running. */
   error: string | null
+  /** Analyses of events that failed in a row (0 after a success); from 3, the « ai » webhooks report it. */
+  failures?: number
+  /** Error of the last of these failures. */
+  failure?: string | null
   onnx_available: boolean
   detection_ready: boolean
   managed: boolean
   /** Models of the built-in recognition that can be downloaded. */
   models: AiModel[]
+  /** The two plate models (detector, reader), both needed for `settings.plates`. Absent: older server. */
+  plate_models?: AiModel[]
 }
 
 /** A downloadable model (`POST /api/v1/ai/models/{id}`). */
@@ -569,6 +641,7 @@ export type WsMessage =
   | { type: 'event'; event: NvrEvent }
   | { type: 'recorder_error'; camera: string; message: string }
   | { type: 'crossing'; crossing: Crossing }
+  | { type: 'journey'; journey: JourneyNotice }
 
 export interface ApiErrorBody {
   error: { code: string; message: string }
@@ -594,6 +667,45 @@ export interface NvrEvent {
   zones: string[]
   /** Objects recognized in the thumbnail by the optional AI provider (empty without it). */
   objects: DetectedObject[]
+  /** Journey between cameras it belongs to (`GET /journeys/{id}`); null or absent: none. */
+  journey?: string | null
+}
+
+/** An arrow between two cameras (`GET/PUT /api/v1/journeys/settings`). */
+export interface JourneyLink {
+  from: string
+  to: string
+  /** Longest time from the end of the event on `from` to the start of the one on `to`, 1 to 600 s. */
+  max_delay_s: number
+  /** Also from `to` to `from`. */
+  both_ways: boolean
+}
+
+export interface JourneySettings {
+  links: JourneyLink[]
+}
+
+export type JourneyDirection = 'arrival' | 'departure'
+
+/** GET /api/v1/journeys/{id}. */
+export interface Journey {
+  id: string
+  label: string | null
+  direction: JourneyDirection | null
+  start_ms: number
+  end_ms: number | null
+  /** One per camera, in order. */
+  events: NvrEvent[]
+}
+
+/** WebSocket `journey`: a journey grew or ended. */
+export interface JourneyNotice {
+  id: string
+  label: string
+  direction: JourneyDirection | null
+  cameras: string[]
+  events: string[]
+  ended: boolean
 }
 
 export interface DetectedObject {
@@ -605,6 +717,10 @@ export interface DetectedObject {
   bbox?: [number, number, number, number]
   /** Detection zone the object is in. */
   zone?: string
+  /** License plate read on this vehicle (`AB123CD`), with `ai.plates`. */
+  plate?: string
+  /** Owner of that plate, when it is one of `ai.known_plates`. */
+  plate_owner?: string
 }
 
 /** `[recording]` of the configuration. */
@@ -710,6 +826,31 @@ export interface UpdateStatus {
   error: string | null
   /** How this RustNVR runs: installation instructions to show. */
   install: 'docker' | 'systemd' | 'other'
+  /** An update can be asked from the interface (installation made by install.sh). */
+  can_install: boolean
+  /** The last update asked from the interface, if any. */
+  install_state: InstallState | null
+}
+
+/** An update asked from the interface. */
+export interface InstallState {
+  /** `requested` (waiting for root), `running`, `done` or `failed`. */
+  state: 'requested' | 'running' | 'done' | 'failed'
+  version: string | null
+  at_ms: number | null
+  /** End of the output of a failed update. */
+  message: string | null
+}
+
+/** A bookmark on the timeline (`GET /api/v1/bookmarks`): a moment of a camera with a note. */
+export interface Bookmark {
+  id: number
+  camera: string
+  at_ms: number
+  note: string
+  /** Account that added it (null without accounts). */
+  author: string | null
+  created_ms: number
 }
 
 /** A protected period (`GET /api/v1/protected`): never deleted by retention. */
@@ -726,7 +867,7 @@ export interface ProtectedRange {
 export type WebhookKind = 'json' | 'discord' | 'ntfy' | 'telegram'
 
 /** What a webhook is called for. */
-export type WebhookEvent = 'motion' | 'objects' | 'end' | 'crossing' | 'storage' | 'camera' | 'recording'
+export type WebhookEvent = 'motion' | 'objects' | 'end' | 'crossing' | 'storage' | 'camera' | 'recording' | 'ai'
 
 /** The message chosen for one kind of call (Discord, ntfy, Telegram); absent fields keep the default. */
 export interface WebhookMessage {
@@ -763,6 +904,12 @@ export interface Webhook {
   messages?: Partial<Record<WebhookEvent, WebhookMessage>>
   /** At most one event, and one line crossing, called per camera every this many minutes; 0 or absent: no limit. */
   cooldown_minutes?: number
+  /** When detections are called (motion, objects, crossings); empty or absent: all the time. Failures always go through. */
+  schedule?: TimeRange[]
+  /** Discord, ntfy, Telegram: a short video of each event called, about a minute after it. */
+  clip?: boolean
+  /** Journeys between cameras: the next cameras of a journey are silent, one message sums it up at its end. */
+  journeys?: boolean
 }
 
 /** POST /api/v1/webhooks/test */
@@ -870,6 +1017,10 @@ export interface BackupPreview {
   cameras: { id: string; name: string }[]
   /** Cameras whose detection settings (zones, lines, masks) are in it. */
   motion: string[]
+  /** Whether the settings of the video wall are in it (absent before 2026.11.10). */
+  wall?: boolean
+  /** Arrows between cameras (journeys) in it. */
+  journeys?: number
   /** Why the restored configuration would not load (empty when it would). */
   problems: string[]
 }
@@ -878,7 +1029,53 @@ export interface BackupPreview {
 export interface BackupRestored {
   files: string[]
   motion: number
+  wall?: boolean
+  journeys?: number
   restart_needed: boolean
+}
+
+/** One automatic backup. */
+export interface AutoBackupFile {
+  name: string
+  bytes: number
+  created_ms: number
+}
+
+/** One attempt at an automatic backup. */
+export interface AutoBackupRun {
+  at_ms: number
+  file: string | null
+  error: string | null
+}
+
+/** GET /api/v1/backup/auto. */
+export interface AutoBackupView {
+  enabled: boolean
+  /** Storage destination written to, empty if none. */
+  destination: string
+  every_days: number
+  keep: number
+  /** A passphrase is stored (never shown). */
+  has_passphrase: boolean
+  /** Folder they are written to. */
+  folder: string | null
+  /** Why that folder cannot be used now. */
+  folder_problem: string | null
+  /** Newest first. */
+  backups: AutoBackupFile[]
+  /** Last attempt since the server started. */
+  last: AutoBackupRun | null
+  /** When the next one is due, while enabled. */
+  next_ms: number | null
+}
+
+/** PUT /api/v1/backup/auto body; `passphrase` absent or empty: the stored one is kept. */
+export interface AutoBackupInput {
+  enabled: boolean
+  destination: string
+  every_days: number
+  keep: number
+  passphrase?: string
 }
 
 /** Kept pictures of one camera on one day (`GET /ai/captures`). */
@@ -911,4 +1108,14 @@ export interface ReplayResult {
   changed: number
   /** Pictures of the day left out (beyond 200). */
   skipped: number
+}
+
+/** Settings of the video wall, the same on every device (`GET` / `PUT /wall`). */
+export interface WallSettings {
+  /** Cameras shown, in this order; empty: every camera. */
+  cameras: string[]
+  /** Cameras per row, 1 to 4; null: chosen from the number of cameras. */
+  columns: number | null
+  /** The camera with motion is enlarged. */
+  focus: boolean
 }

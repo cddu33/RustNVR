@@ -44,6 +44,51 @@ pub struct MotionSettings {
     /// Lines whose crossings are counted.
     #[serde(default)]
     pub lines: Vec<CrossingLine>,
+    /// When motion and crossings count (and motion-gated recording
+    /// records); empty: all the time.
+    #[serde(default)]
+    pub schedule: Vec<crate::schedule::TimeRange>,
+    /// No notification (webhooks: motion, objects, crossings) for this
+    /// camera; events, recording and MQTT go on, and failure notifications
+    /// (camera offline, storage, recording) still go through. Written only
+    /// when set, so that an older version still reads the settings.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mute_notifications: bool,
+    /// A short video of each day (one picture a minute) is made every
+    /// night from the recordings. Written only when set.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub timelapse: bool,
+    /// The picture of an event (thumbnail, object recognition, notifications)
+    /// is the photo the camera gives through ONVIF (`GetSnapshotUri`, full
+    /// definition) instead of a picture of the detection stream; that one
+    /// when the photo fails. Needs the camera's ONVIF port. Written only
+    /// when set.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub camera_photo: bool,
+    /// Widest camera photo kept, in pixels: one of [`CAMERA_PHOTO_WIDTHS`],
+    /// 0 for the camera's own size. Written only when not the default.
+    #[serde(
+        default = "default_camera_photo_width",
+        skip_serializing_if = "is_default_camera_photo_width"
+    )]
+    pub camera_photo_width: u32,
+    /// Do not report a frozen or covered picture for this camera (a camera
+    /// filming a dark room whose light is switched off at night, for
+    /// example). Written only when set.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_picture_check: bool,
+}
+
+/// Widths offered for the camera photo (0: the camera's own size).
+pub const CAMERA_PHOTO_WIDTHS: [u32; 3] = [1280, 1920, 0];
+
+fn default_camera_photo_width() -> u32 {
+    1920
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_default_camera_photo_width(w: &u32) -> bool {
+    *w == default_camera_photo_width()
 }
 
 /// Most crossing lines per camera.
@@ -95,6 +140,12 @@ impl Default for MotionSettings {
             objects: Vec::new(),
             masks: Vec::new(),
             lines: Vec::new(),
+            schedule: Vec::new(),
+            mute_notifications: false,
+            timelapse: false,
+            camera_photo: false,
+            camera_photo_width: 1920,
+            no_picture_check: false,
         }
     }
 }
@@ -166,6 +217,11 @@ impl MotionSettings {
     /// Every problem of these settings (empty when valid).
     pub fn problems(&self) -> Vec<String> {
         let mut p = Vec::new();
+        if !CAMERA_PHOTO_WIDTHS.contains(&self.camera_photo_width) {
+            p.push(
+                "taille de la photo de la caméra : 1280, 1920 ou 0 (taille d'origine)".to_owned(),
+            );
+        }
         if !(1..=100).contains(&self.sensitivity) {
             p.push("la sensibilité doit être comprise entre 1 et 100".to_owned());
         }
@@ -210,6 +266,7 @@ impl MotionSettings {
                 ));
             }
         }
+        p.extend(crate::schedule::problems(&self.schedule, "programmation"));
         if self.lines.len() > MAX_LINES {
             p.push(format!("{MAX_LINES} lignes de passage au maximum"));
         }
@@ -308,6 +365,13 @@ pub struct DetectedObject {
     /// Detection zone the object is in, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub zone: Option<String>,
+    /// License plate read on this vehicle (`AB123CD`, letters and digits
+    /// only), when plate reading is on and the reading is sure enough.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plate: Option<String>,
+    /// Owner of that plate, when it is one of `ai.known_plates`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plate_owner: Option<String>,
 }
 
 /// A detection event, ongoing (`end_ms` is `None`) or finished.
@@ -331,6 +395,9 @@ pub struct DetectionEvent {
     pub has_thumbnail: bool,
     /// Objects recognized in the thumbnail (optional AI; empty without it).
     pub objects: Vec<DetectedObject>,
+    /// Journey between cameras it belongs to: the identifier of the first
+    /// event of the journey (see [`crate::journey`]).
+    pub journey: Option<i64>,
 }
 
 #[cfg(test)]
@@ -352,12 +419,20 @@ mod tests {
             objects: Vec::new(),
             masks: Vec::new(),
             lines: Vec::new(),
+            schedule: Vec::new(),
+            mute_notifications: false,
+            timelapse: false,
+            camera_photo: false,
+            camera_photo_width: 1920,
+            no_picture_check: false,
         };
         let object = |label: &str, bbox: [f32; 4]| DetectedObject {
             label: label.into(),
             score: 0.9,
             bbox: Some(bbox),
             zone: None,
+            plate: None,
+            plate_owner: None,
         };
         // Feet in the path: counts, in « Allée ».
         assert_eq!(
@@ -446,6 +521,35 @@ mod tests {
     }
 
     #[test]
+    fn camera_photo_width_has_a_default_and_three_choices() {
+        // Older settings (no width) keep 1920; the default is not written.
+        let old: MotionSettings = toml::from_str(
+            "enabled = true
+sensitivity = 50
+camera_photo = true",
+        )
+        .expect("old");
+        assert_eq!(old.camera_photo_width, 1920);
+        assert!(
+            !toml::to_string(&old)
+                .expect("toml")
+                .contains("camera_photo_width")
+        );
+        for w in CAMERA_PHOTO_WIDTHS {
+            let s = MotionSettings {
+                camera_photo_width: w,
+                ..MotionSettings::default()
+            };
+            assert!(s.problems().is_empty(), "{w}");
+        }
+        let odd = MotionSettings {
+            camera_photo_width: 1000,
+            ..MotionSettings::default()
+        };
+        assert_eq!(odd.problems().len(), 1);
+    }
+
+    #[test]
     fn validates_settings() {
         assert!(MotionSettings::default().problems().is_empty());
         let bad = MotionSettings {
@@ -460,6 +564,12 @@ mod tests {
             objects: Vec::new(),
             masks: Vec::new(),
             lines: Vec::new(),
+            schedule: Vec::new(),
+            mute_notifications: false,
+            timelapse: false,
+            camera_photo: false,
+            camera_photo_width: 1920,
+            no_picture_check: false,
         };
         assert_eq!(bad.problems().len(), 5, "{:?}", bad.problems());
     }

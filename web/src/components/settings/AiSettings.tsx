@@ -1,4 +1,4 @@
-import { Download, Gpu, PlugZap, ScanSearch, Save } from 'lucide-react'
+import { Download, Gpu, PlugZap, Plus, ScanSearch, Save, Trash2 } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import { describeError } from '../../api/client'
 import { downloadAiModel, getAi, probeAi, setAi, testAi } from '../../api/endpoints'
@@ -8,7 +8,7 @@ import { useAsync } from '../../hooks/useAsync'
 import { formatBytes, formatPercent } from '../../lib/format'
 import { gpuStatusHelp, gpuStatusLabel } from '../../lib/gpu'
 import { OBJECT_GROUPS, OTHER_OBJECTS, objectLabel } from '../../lib/objects'
-import type { AiModel, AiSettings as Settings, AiTestResult, AiView } from '../../types/api'
+import type { AiModel, AiSettings as Settings, AiTestResult, AiView, KnownPlate } from '../../types/api'
 import { Button } from '../ui/Button'
 import { Badge } from '../ui/Card'
 import { ErrorState, LoadingState } from '../ui/States'
@@ -28,11 +28,19 @@ interface Form {
   labels: string[]
   maxPictures: string
   interval: string
+  /** Seconds between the pictures of a long event; 0: off. */
+  watch: number
   timeout: string
   keepPictures: boolean
+  /** Read the plates of the vehicles recognized. */
+  plates: boolean
+  /** Plates known by their owner. */
+  knownPlates: KnownPlate[]
   /** A higher confidence at night. */
   night: boolean
   nightScore: number
+  /** The night follows the camera's measured night vision (else the hours). */
+  nightVision: boolean
   nightFrom: string
   nightTo: string
 }
@@ -48,10 +56,14 @@ function toForm(s: Settings): Form {
     labels: s.labels,
     maxPictures: String(s.max_pictures),
     interval: String(s.interval_seconds),
+    watch: s.watch_seconds ?? 0,
     timeout: String(s.timeout_seconds),
     keepPictures: s.keep_pictures ?? false,
+    plates: s.plates ?? false,
+    knownPlates: s.known_plates ?? [],
     night: Boolean(s.night),
     nightScore: s.night?.min_score ?? Math.min(0.95, s.min_score + 0.2),
+    nightVision: s.night?.when === 'night_vision',
     nightFrom: s.night?.from ?? '20:00',
     nightTo: s.night?.to ?? '07:00',
   }
@@ -63,9 +75,12 @@ function toSettings(f: Form): Settings {
     labels: f.labels,
     max_pictures: Number(f.maxPictures),
     interval_seconds: Number(f.interval),
+    watch_seconds: f.watch,
     timeout_seconds: Number(f.timeout),
     keep_pictures: f.keepPictures,
-    night: f.night ? { min_score: f.nightScore, from: f.nightFrom, to: f.nightTo } : null,
+    plates: f.plates,
+    known_plates: f.knownPlates.map((k) => ({ plate: k.plate.trim(), name: k.name.trim() })),
+    night: f.night ? { min_score: f.nightScore, when: f.nightVision ? ('night_vision' as const) : ('hours' as const), from: f.nightFrom, to: f.nightTo } : null,
   }
   if (f.kind === 'onnx') return { ...base, provider: { type: 'onnx', model: f.model.trim() } }
   if (f.kind === 'http') return { ...base, provider: { type: 'deepstack_http', url: f.url.trim(), ...(f.apiKeyEnv.trim() ? { api_key_env: f.apiKeyEnv.trim() } : {}) } }
@@ -78,8 +93,14 @@ function downloadedModel(models: AiModel[]): string {
   return [...models].reverse().find((m) => m.downloaded)?.path ?? ''
 }
 
+const plateKey = (p: string) => p.toUpperCase().replace(/[^A-Z0-9]/g, '')
+
 function problems(f: Form): string | null {
   const int = (v: string, min: number, max: number) => Number.isInteger(Number(v)) && Number(v) >= min && Number(v) <= max
+  const keys = f.knownPlates.map((k) => plateKey(k.plate))
+  if (keys.some((k) => k.length < 2 || k.length > 16)) return t('Plaque connue : 2 à 16 lettres ou chiffres.', 'Known plate: 2 to 16 letters or digits.')
+  if (new Set(keys).size !== keys.length) return t('Plaque connue en double.', 'Known plate listed twice.')
+  if (f.knownPlates.some((k) => !k.name.trim() || k.name.trim().length > 64)) return t('Chaque plaque connue a besoin d’un nom (64 caractères au plus).', 'Each known plate needs a name (64 characters at most).')
   if (f.kind === 'onnx' && !f.model.trim()) return t('Indiquez le fichier du modèle.', 'Enter the model file.')
   if (f.kind === 'http' && !/^https?:\/\/.+/.test(f.url.trim())) return t('Adresse du serveur : http://… ou https://…', 'Server address: http://… or https://…')
   if (!int(f.maxPictures, 1, 20)) return t('Images par événement : entre 1 et 20.', 'Pictures per event: between 1 and 20.')
@@ -296,6 +317,87 @@ function ModelPicker({ models, current, disabled, onDownloaded, onUse }: { model
   )
 }
 
+/** Plate reading: the switch and the two plate models to download. */
+function KnownPlates({ value, disabled, onChange }: { value: KnownPlate[]; disabled: boolean; onChange: (v: KnownPlate[]) => void }) {
+  const set = (i: number, k: Partial<KnownPlate>) => onChange(value.map((p, j) => (j === i ? { ...p, ...k } : p)))
+  return (
+    <div className="space-y-2">
+      <p className="font-medium">{t('Plaques connues', 'Known plates')}</p>
+      <p className="text-xs text-muted">{t('Une plaque lue qui en fait partie s’affiche avec son nom (« AB-123-CD (Paul) »), dans l’événement, MQTT et les notifications.', 'A plate read that is one of them shows with its name (« AB-123-CD (Paul) »), in the event, MQTT and the notifications.')}</p>
+      {value.map((k, i) => (
+        <div key={i} className="flex flex-wrap items-center gap-2">
+          <input aria-label={t('Plaque', 'Plate')} className="h-9 w-36 rounded-md border border-line bg-bg-2 px-2 font-mono text-sm uppercase" placeholder="AB-123-CD" maxLength={20} value={k.plate} disabled={disabled} onChange={(e) => set(i, { plate: e.target.value })} />
+          <input aria-label={t('Nom', 'Name')} className="h-9 min-w-0 flex-1 rounded-md border border-line bg-bg-2 px-2 text-sm" placeholder={t('Voiture de Paul', 'Paul’s car')} maxLength={64} value={k.name} disabled={disabled} onChange={(e) => set(i, { name: e.target.value })} />
+          <Button size="sm" variant="ghost" icon={<Trash2 className="size-4" />} disabledReason={disabled ? t('Lecture seule', 'Read only') : null} onClick={() => onChange(value.filter((_, j) => j !== i))}>
+            {t('Retirer', 'Remove')}
+          </Button>
+        </div>
+      ))}
+      <Button size="sm" icon={<Plus className="size-4" />} disabledReason={disabled ? t('Lecture seule', 'Read only') : value.length >= 500 ? t('500 plaques au plus.', '500 plates at most.') : null} onClick={() => onChange([...value, { plate: '', name: '' }])}>
+        {t('Ajouter une plaque', 'Add a plate')}
+      </Button>
+    </div>
+  )
+}
+
+function PlateReading({ on, models, disabled, onChange, onDownloaded, known, onKnown }: { on: boolean; models: AiModel[]; disabled: boolean; onChange: (on: boolean) => void; onDownloaded: (m: AiModel) => void; known: KnownPlate[]; onKnown: (v: KnownPlate[]) => void }) {
+  const [busy, setBusy] = useState<string | null>(null)
+  const [error, setError] = useState<string | null>(null)
+  const missing = models.filter((m) => !m.downloaded)
+  const download = async (m: AiModel) => {
+    setBusy(m.id)
+    setError(null)
+    try {
+      onDownloaded(await downloadAiModel(m.id))
+    } catch (e) {
+      setError(describeError(e))
+    } finally {
+      setBusy(null)
+    }
+  }
+  return (
+    <div className="max-w-xl space-y-2 text-sm">
+      <label className="flex items-start gap-2">
+        <input type="checkbox" className="mt-0.5 size-4 accent-accent" checked={on} disabled={disabled} onChange={(e) => onChange(e.target.checked)} />
+        <span>
+          {t('Lire les plaques d’immatriculation', 'Read license plates')}
+          <span className="block text-xs text-muted">
+            {t(
+              'Quand une voiture, un camion, un bus ou une moto est reconnu, RustNVR prend une image du flux principal et lit la plaque (deux petits modèles intégrés, quel que soit le fournisseur ci-dessus). La plaque s’affiche dans l’événement et se cherche dans Événements. Il faut une plaque d’au moins 60 pixels de large dans l’image : une caméra qui filme l’entrée de près. Une plaque n’est gardée que si chaque caractère est lu avec une grande confiance ; mieux vaut rien qu’une plaque fausse.',
+              'When a car, truck, bus or motorcycle is recognized, RustNVR takes a picture of the main stream and reads the plate (two small built-in models, whatever the provider above). The plate shows in the event and can be searched in Events. The plate must be at least 60 pixels wide in the picture: a camera filming the entrance up close. A plate is kept only when every character is read with high confidence; better nothing than a wrong plate.',
+            )}
+          </span>
+        </span>
+      </label>
+      {on && (
+        <div className="ml-6 space-y-2">
+          {models.map((m) => (
+            <div key={m.id} className="rounded-md border border-line p-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-medium">
+                  {m.name} <span className="text-xs font-normal text-muted">— {formatBytes(m.bytes)}</span>
+                </span>
+                {m.downloaded ? (
+                  <Badge tone="ok">{t('Téléchargé', 'Downloaded')}</Badge>
+                ) : (
+                  <Button size="sm" icon={<Download className="size-3.5" />} disabledReason={disabled ? t('Lecture seule', 'Read only') : busy ? t('Téléchargement en cours…', 'Downloading…') : null} onClick={() => void download(m)}>
+                    {busy === m.id ? t('Téléchargement…', 'Downloading…') : t('Télécharger', 'Download')}
+                  </Button>
+                )}
+              </div>
+              <p className="text-xs text-muted">{m.hint}</p>
+              <p className="text-xs text-muted">{t('Licence ', 'Licence ')}{m.license}</p>
+            </div>
+          ))}
+          {missing.length > 0 && <p className="text-xs text-warn">{t('Téléchargez les deux modèles : sans eux, aucune plaque n’est lue.', 'Download both models: without them, no plate is read.')}</p>}
+          {error && <p className="text-xs text-err">{error}</p>}
+          <KnownPlates value={known} disabled={disabled} onChange={onKnown} />
+        </div>
+      )}
+    </div>
+  )
+}
+
 /** Analyses a current picture of a camera and shows what the AI sees. */
 function AiTest({ active }: { active: boolean }) {
   const cameras = useLive((s) => s.cameras).filter((c) => c.status === 'online')
@@ -420,6 +522,13 @@ export function AiSettings() {
         {t('État : ', 'State: ')}<Status v={v} />
         {v.active && v.device && <span className="text-xs text-muted">{t('Calcul : ', 'Computing: ')}<span className="font-medium text-fg">{v.device}</span></span>}
         {v.error && <span className="text-xs text-err">{v.error}</span>}
+        {v.active && (v.failures ?? 0) > 0 && (
+          <span className="text-xs text-err">
+            {t(`${v.failures} analyse(s) en échec de suite`, `${v.failures} analysis(es) failed in a row`)}
+            {v.failure ? ` : ${v.failure}` : ''}
+            {(v.failures ?? 0) >= 3 && t(' — signalé aux webhooks « IA en panne ».', ' — reported to the « AI failing » webhooks.')}
+          </span>
+        )}
         {!v.detection_ready && <span className="text-xs text-warn">{t('La reconnaissance nécessite la détection de mouvement (FFmpeg et base de données).', 'Recognition needs motion detection (FFmpeg and database).')}</span>}
       </div>
 
@@ -489,7 +598,7 @@ export function AiSettings() {
               <input type="checkbox" className="mt-0.5 size-4 accent-accent" checked={form.night} disabled={disabled} onChange={(e) => set('night', e.target.checked)} />
               <span>
                 {t('Plus exigeante la nuit', 'Stricter at night')}
-                <span className="block text-xs text-muted">{t('En infrarouge, insectes, pluie et phares trompent plus souvent l’IA : une confiance plus haute pendant ces heures (heure du serveur).', 'In infrared light, insects, rain and headlights fool the AI more often: a higher confidence during these hours (server time).')}</span>
+                <span className="block text-xs text-muted">{t('En infrarouge, insectes, pluie et phares trompent plus souvent l’IA : une confiance plus haute la nuit.', 'In infrared light, insects, rain and headlights fool the AI more often: a higher confidence at night.')}</span>
               </span>
             </label>
             {form.night && (
@@ -498,6 +607,23 @@ export function AiSettings() {
                   {t('Confiance minimale la nuit : ', 'Minimum confidence at night: ')}<span className="tabular text-fg">{Math.round(form.nightScore * 100)} %</span>
                   <input type="range" min={0.2} max={0.95} step={0.05} className="mt-1 w-full accent-accent" value={form.nightScore} disabled={disabled} onChange={(e) => set('nightScore', Number(e.target.value))} />
                 </label>
+                <fieldset className="space-y-1">
+                  <legend className="sr-only">{t('Quand est-ce la nuit ?', 'When is it night?')}</legend>
+                  <label className="flex items-start gap-2">
+                    <input type="radio" name="ai-night-when" className="mt-0.5 accent-accent" checked={form.nightVision} disabled={disabled} onChange={() => set('nightVision', true)} />
+                    <span>
+                      {t('Quand la caméra passe en vision nocturne', 'When the camera switches to night vision')}
+                      <span className="block text-xs text-muted">{t('Mesuré sur l’image de chaque caméra (noir et blanc). Les heures ci-dessous servent tant que ce n’est pas encore mesuré.', 'Measured on each camera’s picture (black and white). The hours below apply while it is not measured yet.')}</span>
+                    </span>
+                  </label>
+                  <label className="flex items-start gap-2">
+                    <input type="radio" name="ai-night-when" className="mt-0.5 accent-accent" checked={!form.nightVision} disabled={disabled} onChange={() => set('nightVision', false)} />
+                    <span>
+                      {t('Aux heures ci-dessous', 'During the hours below')}
+                      <span className="block text-xs text-muted">{t('Les mêmes pour toutes les caméras (heure du serveur).', 'The same for every camera (server time).')}</span>
+                    </span>
+                  </label>
+                </fieldset>
                 <div className="flex flex-wrap items-center gap-2">
                   {t('De', 'From')}
                   <input type="time" aria-label={t('Début de la nuit', 'Start of the night')} className="h-8 rounded-md border border-line bg-bg-2 px-2" value={form.nightFrom} disabled={disabled} onChange={(e) => set('nightFrom', e.target.value)} />
@@ -521,6 +647,30 @@ export function AiSettings() {
             </span>
           </label>
 
+          {v.onnx_available && v.plate_models && v.plate_models.length > 0 && (
+            <PlateReading
+              on={form.plates}
+              models={v.plate_models}
+              disabled={disabled}
+              onChange={(on) => set('plates', on)}
+              onDownloaded={(m) => setSaved({ ...v, plate_models: (v.plate_models ?? []).map((x) => (x.id === m.id ? m : x)) })}
+              known={form.knownPlates}
+              onKnown={(k) => set('knownPlates', k)}
+            />
+          )}
+
+          <label className="block max-w-xl text-sm">
+            {t('Pendant un mouvement long', 'During a long motion')}
+            <select className={`${inputCls} sm:w-72`} value={form.watch} disabled={disabled} onChange={(e) => set('watch', Number(e.target.value))}>
+              {[...new Set([30, 60, 0, form.watch])].map((s) => (
+                <option key={s} value={s}>
+                  {s === 0 ? t('Ne plus regarder', 'Stop looking') : s === 30 ? t('Une image toutes les 30 s (conseillé)', 'One picture every 30 s (recommended)') : s % 60 === 0 ? t(`Une image toutes les ${s / 60} min`, `One picture every ${s / 60} min`) : t(`Une image toutes les ${s} s`, `One picture every ${s} s`)}
+                </option>
+              ))}
+            </select>
+            <span className="mt-1 block text-xs text-muted">{t('Pluie, vent ou phares peuvent faire durer un mouvement plusieurs minutes : l’IA continue de regarder pour reconnaître quelqu’un qui passe pendant ce temps. Environ 4 % d’un cœur par caméra concernée avec le modèle intégré, seulement tant que le mouvement dure.', 'Rain, wind or headlights can make a motion last for minutes: the AI keeps looking so as to recognize someone passing meanwhile. About 4 % of one core per camera concerned with the built-in model, only while the motion lasts.')}</span>
+          </label>
+
           <details className="text-sm">
             <summary className="cursor-pointer text-muted">{t('Réglages avancés', 'Advanced settings')}</summary>
             <div className="mt-2 grid max-w-xl gap-3 sm:grid-cols-3">
@@ -537,7 +687,7 @@ export function AiSettings() {
                 <input className={inputCls} inputMode="numeric" value={form.timeout} disabled={disabled} onChange={(e) => set('timeout', e.target.value)} />
               </label>
             </div>
-            <p className="mt-1 max-w-xl text-xs text-muted">{t("La vignette est analysée 1 s après le début du mouvement, puis une nouvelle image à chaque intervalle tant que rien n'est reconnu.", "The thumbnail is analysed 1 s after motion starts, then a new picture at each interval as long as nothing is recognized.")}</p>
+            <p className="mt-1 max-w-xl text-xs text-muted">{t("La vignette est analysée 1 s après le début du mouvement, puis une nouvelle image à chaque intervalle tant que rien n'est reconnu, jusqu'au nombre d'images par événement ; ensuite, le réglage « Pendant un mouvement long ».", "The thumbnail is analysed 1 s after motion starts, then a new picture at each interval as long as nothing is recognized, up to the pictures per event; then, the « During a long motion » setting.")}</p>
           </details>
         </>
       )}

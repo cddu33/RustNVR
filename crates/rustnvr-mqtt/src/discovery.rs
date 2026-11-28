@@ -34,6 +34,7 @@ const CAMERA_ENTITIES: &[(&str, &str)] = &[
     ("switch", "active"),
     ("button", "reboot"),
     ("binary_sensor", "night"),
+    ("switch", "notifications"),
 ];
 
 /// Discovery node identifier: the client identifier restricted to the
@@ -311,6 +312,21 @@ pub(crate) fn camera_configs(
             "payload_off": "OFF",
         }),
     );
+    // Off: no notification of its detections, recording and events go on
+    // (an automation mutes a camera while someone is home). Shown with the
+    // main controls.
+    push(
+        "switch",
+        "notifications",
+        entity("notifications", "Notifications"),
+        json!({
+            "icon": "mdi:bell",
+            "state_topic": topics.camera(&c.id, "notifications"),
+            "command_topic": topics.camera(&c.id, "notifications/set"),
+            "payload_on": "ON",
+            "payload_off": "OFF",
+        }),
+    );
     out
 }
 
@@ -454,6 +470,46 @@ pub(crate) fn ptz_config(
     )
 }
 
+/// Discovery topics of the PTZ move buttons of camera `cam`.
+pub(crate) fn ptz_move_config_topics(prefix: &str, client_id: &str, cam: &CameraId) -> Vec<String> {
+    crate::PtzStep::ALL
+        .iter()
+        .map(|(_, key, _, _)| {
+            config_topic(prefix, "button", client_id, &format!("{cam}_ptz_{key}"))
+        })
+        .collect()
+}
+
+/// Discovery messages of the PTZ move buttons of camera `c`: each press moves
+/// it a little (`<p>/<camera>/ptz/move`).
+pub(crate) fn ptz_move_configs(
+    prefix: &str,
+    client_id: &str,
+    topics: &Topics,
+    c: &CameraView,
+) -> Vec<(String, String)> {
+    let node = node_id(client_id);
+    crate::PtzStep::ALL
+        .iter()
+        .map(|(_, key, name, icon)| {
+            (
+                config_topic(prefix, "button", client_id, &format!("{}_ptz_{key}", c.id)),
+                json!({
+                    "name": name,
+                    "unique_id": format!("{node}_{}_ptz_{key}", c.id),
+                    "object_id": format!("{node}_{}_ptz_{key}", c.id),
+                    "icon": icon,
+                    "command_topic": topics.camera(&c.id, "ptz/move"),
+                    "payload_press": key,
+                    "device": camera_device(&node, c),
+                    "availability": [{ "topic": topics.availability() }],
+                })
+                .to_string(),
+            )
+        })
+        .collect()
+}
+
 /// Discovery messages of the presence of `line` of camera `c`: who is inside
 /// (sensor) and a reset button.
 pub(crate) fn presence_configs(
@@ -520,6 +576,7 @@ mod tests {
             motion_active: false,
             audio_enabled: true,
             active: true,
+            notifications: true,
             onvif: true,
             night: Some(true),
             device: Some(crate::DeviceView {
@@ -531,7 +588,25 @@ mod tests {
             person_detection: true,
             presence: vec![("Porte du garage".into(), 1)],
             ptz_presets: vec!["Portail".into(), "Allée".into()],
+            ptz: true,
         };
+        // PTZ moves: six buttons sending their direction.
+        let moves = ptz_move_configs("homeassistant", "rustnvr", &topics, &cam);
+        assert_eq!(moves.len(), 6);
+        assert_eq!(
+            moves.iter().map(|(t, _)| t.clone()).collect::<Vec<_>>(),
+            ptz_move_config_topics("homeassistant", "rustnvr", &cam.id)
+        );
+        assert_eq!(
+            moves[0].0,
+            "homeassistant/button/rustnvr/jardin_ptz_left/config"
+        );
+        let left: Value = serde_json::from_str(&moves[0].1).expect("json");
+        assert_eq!(left["command_topic"], "rustnvr/jardin/ptz/move");
+        assert_eq!(left["payload_press"], "left");
+        assert_eq!(left["name"], "PTZ gauche");
+        let zoom: Value = serde_json::from_str(&moves[5].1).expect("json");
+        assert_eq!(zoom["payload_press"], "zoom_out");
         // PTZ presets: a selector whose options are their names.
         let (topic, payload) = ptz_config("homeassistant", "rustnvr", &topics, &cam);
         assert_eq!(
@@ -627,6 +702,16 @@ mod tests {
         let night: Value = serde_json::from_str(&configs[14].1).expect("json");
         assert_eq!(night["state_topic"], "rustnvr/jardin/night");
         assert_eq!(night["name"], "Vision nocturne");
+        assert_eq!(
+            configs[15].0,
+            "homeassistant/switch/rustnvr/jardin_notifications/config"
+        );
+        let notifications: Value = serde_json::from_str(&configs[15].1).expect("json");
+        assert_eq!(
+            notifications["command_topic"],
+            "rustnvr/jardin/notifications/set"
+        );
+        assert_eq!(notifications["name"], "Notifications");
         // The NVR: a switch pausing detection everywhere.
         let nvr = nvr_configs("homeassistant", "rustnvr", &topics);
         assert_eq!(nvr[0].0, "homeassistant/switch/rustnvr/detection/config");

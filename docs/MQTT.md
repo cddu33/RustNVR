@@ -39,6 +39,7 @@ Par caméra (appareil nommé comme la caméra) :
 | Vision nocturne | `binary_sensor` | la caméra filme en vision nocturne (image en noir et blanc, infrarouge), mesuré chaque minute sur l'image ; publié une fois connu |
 | Redémarrer la caméra | `button` (configuration) | redémarre la caméra par ONVIF ; seulement pour les caméras dont le port ONVIF est réglé (compte administrateur de la caméra nécessaire) |
 | Caméra active | `switch` | coupé : la caméra est mise en pause (ni connexion, ni enregistrement, ni détection) jusqu'à ce qu'on le rallume ou jusqu'au redémarrage de RustNVR, qui ne garde pas la pause ; toutes les caméras, celles de `config.toml` comprises |
+| Notifications | `switch` | coupé : plus de notification (webhooks) des mouvements, objets et passages de la caméra ; elle enregistre et garde ses événements, ses entités MQTT continuent, les pannes sont toujours signalées. Gardé au redémarrage (réglages de détection de la caméra) |
 | Personne | `binary_sensor` (`occupancy`) | personne reconnue pendant le mouvement (seulement avec l'IA optionnelle, [AI.md](AI.md)) |
 | Dernier mouvement | `camera` | image prise au début du dernier événement |
 | Dernière personne | `camera` | image où une personne a été reconnue, cadres bleus dessinés (seulement avec l'IA optionnelle) |
@@ -46,6 +47,7 @@ Par caméra (appareil nommé comme la caméra) :
 | Prendre une capture | `button` | image de la caméra tout de suite (flux principal, 1920 px de large au plus, masques de confidentialité appliqués), publiée sur l'entité « Capture » |
 | Capture | `camera` | dernière image prise par le bouton « Prendre une capture » |
 | Position PTZ | `select` | caméras motorisées (port ONVIF réglé) : choisir une position enregistrée y envoie la caméra ; les options sont les noms des positions, lus au démarrage et après chaque ajout ou suppression depuis l'interface (une position créée dans l'appli du fabricant apparaît au prochain démarrage) |
+| PTZ gauche, PTZ droite, PTZ haut, PTZ bas, PTZ zoom avant, PTZ zoom arrière | `button` | caméras motorisées (elles ont répondu en ONVIF PTZ) : chaque appui fait bouger la caméra un court instant (0,6 s à mi-vitesse) |
 
 Pour une caméra dont le port ONVIF est réglé, l'appareil Home Assistant
 porte ce que la caméra dit d'elle-même (fabricant, modèle, firmware, numéro
@@ -86,6 +88,8 @@ retenus vides).
 | `<p>/<caméra>/reboot` | n'importe quel message (commande) : redémarre la caméra par ONVIF | — |
 | `<p>/<caméra>/active` | `ON` / `OFF` (caméra en marche, pas en pause) | oui |
 | `<p>/<caméra>/active/set` | commande `ON` (reprendre) / `OFF` (pause jusqu'au redémarrage) | — |
+| `<p>/<caméra>/notifications` | `ON` / `OFF` (notifications de ses détections envoyées) | oui |
+| `<p>/<caméra>/notifications/set` | commande `ON` / `OFF` | — |
 | `<p>/<caméra>/person` | `ON` / `OFF` (personne reconnue, IA optionnelle) | oui |
 | `<p>/<caméra>/recording` | `ON` / `OFF` | oui |
 | `<p>/<caméra>/record_mode` | `Continu` / `Sur mouvement` / `Arrêté` | oui |
@@ -96,10 +100,12 @@ retenus vides).
 | `<p>/<caméra>/snapshot` | JPEG du dernier événement | oui |
 | `<p>/<caméra>/<objet>/snapshot` | JPEG de la dernière image où un objet de ce type (`person`, `car`, `dog`…) a été reconnu, cadres bleus de ces objets dessinés ; publié avant le passage de `person` à `ON` | oui |
 | `<p>/<caméra>/crossing` | JSON de chaque passage d'une ligne : `line`, `direction` (`forward` / `backward`), `at_ms`, `today`, `object` (objet vu sur la ligne, lignes limitées à des objets ; sinon `null`) | non |
+| `<p>/journey` | JSON de chaque trajet entre caméras terminé (Paramètres → Trajets) : `id`, `label`, `direction` (`arrival` / `departure` / `null`), `cameras` (dans l'ordre), `events`, `start_ms`, `end_ms` | non |
 | `<p>/<caméra>/line/<ligne>/today` | passages de la ligne depuis minuit | oui |
 | `<p>/<caméra>/line/<ligne>/present` | qui est à l'intérieur (lignes qui comptent les présences : entrées − sorties depuis minuit ou la remise à zéro) ; entité « Présents · ligne » | oui |
 | `<p>/<caméra>/line/<ligne>/presence/reset` | n'importe quel message (commande) : remet le compte à zéro ; bouton « Remettre à zéro · ligne » | — |
 | `<p>/<caméra>/ptz/preset/set` | nom d'une position enregistrée sur la caméra (commande) : la caméra motorisée y va ; sélecteur « Position PTZ » | — |
+| `<p>/<caméra>/ptz/move` | `left`, `right`, `up`, `down`, `zoom_in` ou `zoom_out` (commande) : un court mouvement de la caméra motorisée ; boutons « PTZ … » | — |
 | `<p>/<caméra>/event` | JSON à chaque début, mise à jour et fin d'événement | non |
 | `<p>/detection` | `ON` / `OFF` (détection en marche / en pause sur toutes les caméras) | oui |
 | `<p>/detection/set` | commande `ON` (reprendre) / `OFF` (mettre en pause) | — |
@@ -119,7 +125,10 @@ Exemple de message `event` :
 sans zones).
 
 `objects` : objets reconnus par l'IA optionnelle (voir [AI.md](AI.md)), par
-exemple `[{"label":"person","score":0.87,"bbox":[0.25,0.25,0.5,0.75],"zone":"Allée"}]` (`zone` : zone de détection où se trouve l'objet, s'il y en a une) ; un
+exemple `[{"label":"person","score":0.87,"bbox":[0.25,0.25,0.5,0.75],"zone":"Allée"}]` (`zone` : zone de détection où se trouve l'objet, s'il y en a une ;
+`plate` : plaque lue sur un véhicule, `"AB123CD"`, avec la lecture des
+plaques de [AI.md](AI.md) ; `plate_owner` : son nom quand c'est une plaque
+connue) ; un
 message `event` supplémentaire est publié quand l'analyse se termine.
 
 Les messages de découverte sont publiés (retenus) sous

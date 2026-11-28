@@ -52,6 +52,25 @@ pub struct EventFilter {
     pub to_ms: i64,
     /// Most events returned (newest first), capped at [`MAX_EVENTS_PER_QUERY`].
     pub limit: u32,
+    /// Only events where one of these objects was recognized (labels).
+    pub objects: Option<Vec<String>>,
+    /// Only events in one of these zones (motion zones, or the zone of a
+    /// recognized object).
+    pub zones: Option<Vec<String>>,
+    /// Only events with a plate read containing this text (capital letters
+    /// and digits only: anything else never matches).
+    pub plate: Option<String>,
+}
+
+/// What [`Database::delete_event`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EventDeletion {
+    /// Deleted, with its thumbnail.
+    Deleted,
+    /// No such event.
+    Missing,
+    /// Still going on: kept.
+    Ongoing,
 }
 
 /// A finished recording segment in the index.
@@ -84,6 +103,36 @@ fn segment_from_row(r: &SqliteRow) -> Result<SegmentRecord, DbError> {
         end_ms: r.try_get("end_ms")?,
         bytes: u64::try_from(bytes).unwrap_or(0),
     })
+}
+
+/// A bookmark on the timeline: a moment of a camera with a note.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Bookmark {
+    /// Identifier.
+    pub id: i64,
+    /// Camera identifier.
+    pub camera: String,
+    /// The moment (ms since the Unix epoch).
+    pub at_ms: i64,
+    /// The note typed by the user.
+    pub note: String,
+    /// Account that added it, if any.
+    pub author: Option<String>,
+    /// When it was added.
+    pub created_ms: i64,
+}
+
+impl Bookmark {
+    fn from_row(r: &sqlx::sqlite::SqliteRow) -> Result<Self, sqlx::Error> {
+        Ok(Self {
+            id: r.try_get("id")?,
+            camera: r.try_get("camera")?,
+            at_ms: r.try_get("at_ms")?,
+            note: r.try_get("note")?,
+            author: r.try_get("author")?,
+            created_ms: r.try_get("created_ms")?,
+        })
+    }
 }
 
 /// A period of recordings kept whatever the retention.
@@ -125,6 +174,42 @@ pub struct UserRecord {
     pub created_ms: i64,
     /// Cameras a viewer may see (`None`: all of them).
     pub cameras: Option<Vec<String>>,
+    /// The two-step login (TOTP) is on.
+    pub totp: bool,
+}
+
+/// An API token of an account (its secret is never kept).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ApiTokenRecord {
+    /// Identifier.
+    pub id: i64,
+    /// Account the token signs in as.
+    pub username: String,
+    /// Name given at its creation (the device or script).
+    pub name: String,
+    /// Reading only, even for an administrator.
+    pub read_only: bool,
+    /// Creation time (ms since the Unix epoch).
+    pub created_ms: i64,
+    /// Last use, if any.
+    pub last_used_ms: Option<i64>,
+}
+
+/// Who an API token signs in as.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TokenUser {
+    /// Token identifier.
+    pub id: i64,
+    /// Account.
+    pub username: String,
+    /// Role of the account.
+    pub role: String,
+    /// Cameras the account sees (`None`: all of them).
+    pub cameras: Option<Vec<String>>,
+    /// Reading only.
+    pub read_only: bool,
+    /// Last use, if any.
+    pub last_used_ms: Option<i64>,
 }
 
 /// A line of the activity log of the accounts.
@@ -175,13 +260,21 @@ fn event_from_row(row: &SqliteRow) -> Result<DetectionEvent, DbError> {
         zones: serde_json::from_str(&zones)?,
         has_thumbnail: thumbnail.is_some(),
         objects: serde_json::from_str(&objects)?,
+        journey: row.try_get("journey")?,
     })
 }
 
 impl Database {
     /// Opens (creating it if needed) the database in `dir`, applies pending
-    /// migrations and closes events left open by a crash.
+    /// migrations and closes events left open by a crash at their start.
     pub async fn open(dir: &Path) -> Result<Self, DbError> {
+        Self::open_after(dir, None).await
+    }
+
+    /// [`Self::open`], closing the events left open by a crash at
+    /// `last_alive_ms`, the last moment RustNVR was known to run (instead of
+    /// their start), when it is after their start.
+    pub async fn open_after(dir: &Path, last_alive_ms: Option<i64>) -> Result<Self, DbError> {
         std::fs::create_dir_all(dir)?;
         let options = SqliteConnectOptions::new()
             .filename(dir.join("rustnvr.db"))
@@ -200,10 +293,15 @@ impl Database {
             pool,
             thumbnails: dir.join("thumbnails"),
         };
-        let closed = sqlx::query("UPDATE events SET end_ms = start_ms WHERE end_ms IS NULL")
-            .execute(&db.pool)
-            .await?
-            .rows_affected();
+        let closed = sqlx::query(
+            "UPDATE events SET end_ms = \
+             CASE WHEN ?1 IS NULL OR ?1 < start_ms THEN start_ms ELSE ?1 END \
+             WHERE end_ms IS NULL",
+        )
+        .bind(last_alive_ms)
+        .execute(&db.pool)
+        .await?
+        .rows_affected();
         if closed > 0 {
             tracing::info!(
                 events = closed,
@@ -243,6 +341,7 @@ impl Database {
             zones: zones.to_vec(),
             has_thumbnail: false,
             objects: Vec::new(),
+            journey: None,
         })
     }
 
@@ -312,11 +411,33 @@ impl Database {
     pub async fn events(&self, f: &EventFilter) -> Result<Vec<DetectionEvent>, DbError> {
         let limit = f.limit.clamp(1, MAX_EVENTS_PER_QUERY);
         let cameras = f.cameras.as_ref().map(serde_json::to_string).transpose()?;
+        let objects = f.objects.as_ref().map(serde_json::to_string).transpose()?;
+        let zones = f.zones.as_ref().map(serde_json::to_string).transpose()?;
+        // Letters and digits only, so no LIKE wildcard gets in.
+        let plate = f
+            .plate
+            .as_deref()
+            .filter(|p| {
+                p.bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+            })
+            .map(|p| format!("%{p}%"));
+        if f.plate.is_some() && plate.is_none() {
+            return Ok(Vec::new());
+        }
         // An ongoing event (end_ms NULL) overlaps any period after its start.
         let rows = sqlx::query(
             "SELECT * FROM events \
              WHERE (?1 IS NULL OR camera = ?1) AND start_ms < ?3 AND COALESCE(end_ms, ?3) >= ?2 \
              AND (?5 IS NULL OR camera IN (SELECT value FROM json_each(?5))) \
+             AND (?6 IS NULL OR EXISTS (SELECT 1 FROM json_each(events.objects) o \
+                  WHERE json_extract(o.value, '$.label') IN (SELECT value FROM json_each(?6)))) \
+             AND (?7 IS NULL OR EXISTS (SELECT 1 FROM json_each(events.zones) z \
+                  WHERE z.value IN (SELECT value FROM json_each(?7))) \
+                  OR EXISTS (SELECT 1 FROM json_each(events.objects) o \
+                  WHERE json_extract(o.value, '$.zone') IN (SELECT value FROM json_each(?7)))) \
+             AND (?8 IS NULL OR EXISTS (SELECT 1 FROM json_each(events.objects) o \
+                  WHERE json_extract(o.value, '$.plate') LIKE ?8)) \
              ORDER BY start_ms DESC LIMIT ?4",
         )
         .bind(f.camera.as_ref().map(CameraId::as_str))
@@ -324,6 +445,9 @@ impl Database {
         .bind(f.to_ms)
         .bind(i64::from(limit))
         .bind(cameras)
+        .bind(objects)
+        .bind(zones)
+        .bind(plate)
         .fetch_all(&self.pool)
         .await?;
         rows.iter().map(event_from_row).collect()
@@ -353,6 +477,51 @@ impl Database {
         .await
         .map_err(std::io::Error::other)?;
         Ok(deleted)
+    }
+
+    /// Deletes one finished event with its thumbnail. The other events of
+    /// its journey stay together: the journey is then named after the first
+    /// one left, and is no journey any more with a single event.
+    pub async fn delete_event(&self, id: i64) -> Result<EventDeletion, DbError> {
+        let mut tx = self.pool.begin().await?;
+        let row = sqlx::query("SELECT end_ms, thumbnail, journey FROM events WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?;
+        let Some(row) = row else {
+            return Ok(EventDeletion::Missing);
+        };
+        let end: Option<i64> = row.try_get("end_ms")?;
+        if end.is_none() {
+            return Ok(EventDeletion::Ongoing);
+        }
+        let thumbnail: Option<String> = row.try_get("thumbnail")?;
+        let journey: Option<i64> = row.try_get("journey")?;
+        sqlx::query("DELETE FROM events WHERE id = ?")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        if let Some(journey) = journey {
+            let left: Vec<i64> =
+                sqlx::query_scalar("SELECT id FROM events WHERE journey = ? ORDER BY start_ms, id")
+                    .bind(journey)
+                    .fetch_all(&mut *tx)
+                    .await?;
+            let named = (left.len() > 1).then(|| left[0]);
+            if named != Some(journey) {
+                sqlx::query("UPDATE events SET journey = ? WHERE journey = ?")
+                    .bind(named)
+                    .bind(journey)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+        }
+        tx.commit().await?;
+        if let Some(t) = thumbnail {
+            let path = self.thumbnails.join(t);
+            let _ = tokio::fs::remove_file(path).await;
+        }
+        Ok(EventDeletion::Deleted)
     }
 
     /// Motion detection settings of every camera that has some.
@@ -397,7 +566,7 @@ impl Database {
     /// Every account, by name.
     pub async fn users(&self) -> Result<Vec<UserRecord>, DbError> {
         let rows =
-            sqlx::query("SELECT username, role, created_ms, cameras FROM users ORDER BY username")
+            sqlx::query("SELECT username, role, created_ms, cameras, totp_secret IS NOT NULL AS totp FROM users ORDER BY username")
                 .fetch_all(&self.pool)
                 .await?;
         rows.iter()
@@ -407,6 +576,7 @@ impl Database {
                     role: r.try_get("role")?,
                     created_ms: r.try_get("created_ms")?,
                     cameras: cameras_from_row(r)?,
+                    totp: r.try_get("totp")?,
                 })
             })
             .collect()
@@ -486,14 +656,195 @@ impl Database {
         Ok(done.rows_affected() == 1)
     }
 
-    /// Deletes an account and its sessions; false if it did not exist.
+    /// Deletes an account, its sessions, its API tokens and its recovery
+    /// codes; false if it did not exist.
     pub async fn delete_user(&self, username: &str) -> Result<bool, DbError> {
         self.delete_sessions_of(username).await?;
+        sqlx::query("DELETE FROM api_tokens WHERE username = ?")
+            .bind(username)
+            .execute(&self.pool)
+            .await?;
+        sqlx::query("DELETE FROM recovery_codes WHERE username = ?")
+            .bind(username)
+            .execute(&self.pool)
+            .await?;
         let done = sqlx::query("DELETE FROM users WHERE username = ?")
             .bind(username)
             .execute(&self.pool)
             .await?;
         Ok(done.rows_affected() == 1)
+    }
+
+    /// The TOTP secret of an account (base32), if its two-step login is on.
+    pub async fn user_totp(&self, username: &str) -> Result<Option<String>, DbError> {
+        Ok(
+            sqlx::query("SELECT totp_secret FROM users WHERE username = ?")
+                .bind(username)
+                .fetch_optional(&self.pool)
+                .await?
+                .map(|r| r.try_get::<Option<String>, _>("totp_secret"))
+                .transpose()?
+                .flatten(),
+        )
+    }
+
+    /// Turns the two-step login of an account on with `secret`, with these
+    /// recovery codes (SHA-256), or off (`None`, codes forgotten); false if
+    /// the account does not exist.
+    pub async fn set_user_totp(
+        &self,
+        username: &str,
+        secret: Option<&str>,
+        recovery_hashes: &[String],
+    ) -> Result<bool, DbError> {
+        let mut tx = self.pool.begin().await?;
+        let done =
+            sqlx::query("UPDATE users SET totp_secret = ?, totp_step = NULL WHERE username = ?")
+                .bind(secret)
+                .bind(username)
+                .execute(&mut *tx)
+                .await?;
+        sqlx::query("DELETE FROM recovery_codes WHERE username = ?")
+            .bind(username)
+            .execute(&mut *tx)
+            .await?;
+        if secret.is_some() {
+            for hash in recovery_hashes {
+                sqlx::query(
+                    "INSERT OR IGNORE INTO recovery_codes (username, code_hash) VALUES (?, ?)",
+                )
+                .bind(username)
+                .bind(hash)
+                .execute(&mut *tx)
+                .await?;
+            }
+        }
+        tx.commit().await?;
+        Ok(done.rows_affected() == 1)
+    }
+
+    /// Records that the code of 30-second `step` was used; false if that
+    /// step, or a later one, was already used (a code works once).
+    pub async fn use_totp_step(&self, username: &str, step: i64) -> Result<bool, DbError> {
+        let done = sqlx::query(
+            "UPDATE users SET totp_step = ? WHERE username = ?              AND totp_secret IS NOT NULL AND (totp_step IS NULL OR totp_step < ?)",
+        )
+        .bind(step)
+        .bind(username)
+        .bind(step)
+        .execute(&self.pool)
+        .await?;
+        Ok(done.rows_affected() == 1)
+    }
+
+    /// Uses a recovery code (SHA-256); false if it is not one of the account.
+    pub async fn use_recovery_code(
+        &self,
+        username: &str,
+        code_hash: &str,
+    ) -> Result<bool, DbError> {
+        let done = sqlx::query("DELETE FROM recovery_codes WHERE username = ? AND code_hash = ?")
+            .bind(username)
+            .bind(code_hash)
+            .execute(&self.pool)
+            .await?;
+        Ok(done.rows_affected() == 1)
+    }
+
+    /// Recovery codes an account has left.
+    pub async fn recovery_codes_left(&self, username: &str) -> Result<i64, DbError> {
+        Ok(
+            sqlx::query("SELECT COUNT(*) AS n FROM recovery_codes WHERE username = ?")
+                .bind(username)
+                .fetch_one(&self.pool)
+                .await?
+                .try_get("n")?,
+        )
+    }
+
+    /// Creates an API token (SHA-256 of its secret); its identifier.
+    pub async fn create_api_token(
+        &self,
+        username: &str,
+        name: &str,
+        token_hash: &str,
+        read_only: bool,
+        now_ms: i64,
+    ) -> Result<i64, DbError> {
+        Ok(sqlx::query(
+            "INSERT INTO api_tokens (username, name, token_hash, read_only, created_ms)              VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(username)
+        .bind(name)
+        .bind(token_hash)
+        .bind(read_only)
+        .bind(now_ms)
+        .execute(&self.pool)
+        .await?
+        .last_insert_rowid())
+    }
+
+    /// The API tokens of an account, newest first.
+    pub async fn api_tokens(&self, username: &str) -> Result<Vec<ApiTokenRecord>, DbError> {
+        let rows = sqlx::query(
+            "SELECT id, username, name, read_only, created_ms, last_used_ms FROM api_tokens              WHERE username = ? ORDER BY id DESC",
+        )
+        .bind(username)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter()
+            .map(|r| {
+                Ok(ApiTokenRecord {
+                    id: r.try_get("id")?,
+                    username: r.try_get("username")?,
+                    name: r.try_get("name")?,
+                    read_only: r.try_get("read_only")?,
+                    created_ms: r.try_get("created_ms")?,
+                    last_used_ms: r.try_get("last_used_ms")?,
+                })
+            })
+            .collect()
+    }
+
+    /// Revokes an API token of an account; false if it has no such token.
+    pub async fn delete_api_token(&self, username: &str, id: i64) -> Result<bool, DbError> {
+        let done = sqlx::query("DELETE FROM api_tokens WHERE id = ? AND username = ?")
+            .bind(id)
+            .bind(username)
+            .execute(&self.pool)
+            .await?;
+        Ok(done.rows_affected() == 1)
+    }
+
+    /// Who the API token of this SHA-256 signs in as.
+    pub async fn api_token_user(&self, token_hash: &str) -> Result<Option<TokenUser>, DbError> {
+        let row = sqlx::query(
+            "SELECT t.id, t.read_only, t.last_used_ms, u.username, u.role, u.cameras              FROM api_tokens t JOIN users u ON u.username = t.username WHERE t.token_hash = ?",
+        )
+        .bind(token_hash)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(|r| {
+            Ok(TokenUser {
+                id: r.try_get("id")?,
+                username: r.try_get("username")?,
+                role: r.try_get("role")?,
+                cameras: cameras_from_row(&r)?,
+                read_only: r.try_get("read_only")?,
+                last_used_ms: r.try_get("last_used_ms")?,
+            })
+        })
+        .transpose()
+    }
+
+    /// Records the last use of an API token.
+    pub async fn touch_api_token(&self, id: i64, now_ms: i64) -> Result<(), DbError> {
+        sqlx::query("UPDATE api_tokens SET last_used_ms = ? WHERE id = ?")
+            .bind(now_ms)
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
     }
 
     /// Records a login session.
@@ -755,6 +1106,179 @@ impl Database {
         Ok(())
     }
 
+    /// Adds a bookmark.
+    pub async fn add_bookmark(
+        &self,
+        camera: &str,
+        at_ms: i64,
+        note: &str,
+        author: Option<&str>,
+        now_ms: i64,
+    ) -> Result<Bookmark, DbError> {
+        let id: i64 = sqlx::query_scalar(
+            "INSERT INTO bookmarks (camera, at_ms, note, author, created_ms) \
+             VALUES (?, ?, ?, ?, ?) RETURNING id",
+        )
+        .bind(camera)
+        .bind(at_ms)
+        .bind(note)
+        .bind(author)
+        .bind(now_ms)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(Bookmark {
+            id,
+            camera: camera.to_owned(),
+            at_ms,
+            note: note.to_owned(),
+            author: author.map(str::to_owned),
+            created_ms: now_ms,
+        })
+    }
+
+    /// Bookmarks from `from_ms` (included) to `to_ms` (excluded), of one
+    /// camera or all, oldest first, `limit` at most.
+    pub async fn bookmarks(
+        &self,
+        from_ms: i64,
+        to_ms: i64,
+        camera: Option<&str>,
+        limit: u32,
+    ) -> Result<Vec<Bookmark>, DbError> {
+        let rows = sqlx::query(
+            "SELECT id, camera, at_ms, note, author, created_ms FROM bookmarks \
+             WHERE at_ms >= ? AND at_ms < ? AND (? IS NULL OR camera = ?) \
+             ORDER BY at_ms LIMIT ?",
+        )
+        .bind(from_ms)
+        .bind(to_ms)
+        .bind(camera)
+        .bind(camera)
+        .bind(i64::from(limit))
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter()
+            .map(|r| Bookmark::from_row(r).map_err(DbError::from))
+            .collect()
+    }
+
+    /// One bookmark.
+    pub async fn bookmark(&self, id: i64) -> Result<Option<Bookmark>, DbError> {
+        sqlx::query(
+            "SELECT id, camera, at_ms, note, author, created_ms FROM bookmarks WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?
+        .map(|r| Bookmark::from_row(&r).map_err(DbError::from))
+        .transpose()
+    }
+
+    /// Removes a bookmark; `false` if there was none with this identifier.
+    pub async fn delete_bookmark(&self, id: i64) -> Result<bool, DbError> {
+        Ok(sqlx::query("DELETE FROM bookmarks WHERE id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await?
+            .rows_affected()
+            > 0)
+    }
+
+    /// Order of the cameras chosen in the interface (identifiers, first
+    /// first); empty: the order of the configuration.
+    pub async fn camera_order(&self) -> Result<Vec<String>, DbError> {
+        sqlx::query("SELECT camera FROM camera_order ORDER BY position")
+            .fetch_all(&self.pool)
+            .await?
+            .iter()
+            .map(|r| r.try_get("camera").map_err(DbError::from))
+            .collect()
+    }
+
+    /// Replaces the order of the cameras (empty: back to the configuration).
+    pub async fn set_camera_order(&self, cameras: &[String]) -> Result<(), DbError> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("DELETE FROM camera_order")
+            .execute(&mut *tx)
+            .await?;
+        for (position, camera) in cameras.iter().enumerate() {
+            sqlx::query("INSERT INTO camera_order (camera, position) VALUES (?, ?)")
+                .bind(camera)
+                .bind(i64::try_from(position).unwrap_or(i64::MAX))
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Settings of the video wall (JSON, as the API writes them), if chosen.
+    pub async fn wall_settings(&self) -> Result<Option<String>, DbError> {
+        Ok(
+            sqlx::query("SELECT settings FROM wall_settings WHERE id = 1")
+                .fetch_optional(&self.pool)
+                .await?
+                .map(|r| r.try_get("settings"))
+                .transpose()?,
+        )
+    }
+
+    /// Stores the settings of the video wall (JSON).
+    pub async fn set_wall_settings(&self, json: &str) -> Result<(), DbError> {
+        sqlx::query(
+            "INSERT INTO wall_settings (id, settings) VALUES (1, ?) \
+             ON CONFLICT(id) DO UPDATE SET settings = excluded.settings",
+        )
+        .bind(json)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// The arrows between cameras (JSON of `JourneySettings`), if chosen.
+    pub async fn journey_settings(&self) -> Result<Option<String>, DbError> {
+        Ok(
+            sqlx::query("SELECT settings FROM journey_settings WHERE id = 1")
+                .fetch_optional(&self.pool)
+                .await?
+                .map(|r| r.try_get("settings"))
+                .transpose()?,
+        )
+    }
+
+    /// Stores the arrows between cameras (JSON).
+    pub async fn set_journey_settings(&self, json: &str) -> Result<(), DbError> {
+        sqlx::query(
+            "INSERT INTO journey_settings (id, settings) VALUES (1, ?) \
+             ON CONFLICT(id) DO UPDATE SET settings = excluded.settings",
+        )
+        .bind(json)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Puts the events `ids` into the journey `journey` (the identifier of
+    /// its first event).
+    pub async fn set_journey(&self, ids: &[i64], journey: i64) -> Result<(), DbError> {
+        sqlx::query("UPDATE events SET journey = ?1 WHERE id IN (SELECT value FROM json_each(?2))")
+            .bind(journey)
+            .bind(serde_json::to_string(ids)?)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// The events of a journey, in order; empty when there is none (or its
+    /// events were removed by the retention).
+    pub async fn journey_events(&self, journey: i64) -> Result<Vec<DetectionEvent>, DbError> {
+        let rows = sqlx::query("SELECT * FROM events WHERE journey = ? ORDER BY start_ms, id")
+            .bind(journey)
+            .fetch_all(&self.pool)
+            .await?;
+        rows.iter().map(event_from_row).collect()
+    }
+
     /// Removes crossings older than `before_ms` (with the events retention).
     pub async fn delete_crossings_before(&self, before_ms: i64) -> Result<u64, DbError> {
         Ok(sqlx::query("DELETE FROM crossings WHERE at_ms < ?")
@@ -940,6 +1464,8 @@ mod tests {
             score: 0.9,
             bbox: Some([0.1, 0.2, 0.3, 0.4]),
             zone: Some("Allée".into()),
+            plate: None,
+            plate_owner: None,
         };
         db.set_objects(e1.id, std::slice::from_ref(&person))
             .await
@@ -956,6 +1482,9 @@ mod tests {
                 from_ms: 0,
                 to_ms: 20_000,
                 limit: 10,
+                objects: None,
+                zones: None,
+                plate: None,
             })
             .await
             .expect("list");
@@ -967,6 +1496,59 @@ mod tests {
         assert_eq!(all[1].objects, vec![person]);
         assert!(all[0].objects.is_empty());
         assert!(all[1].has_thumbnail && (all[1].score - 0.4).abs() < 1e-6);
+        // Searched by object and by zone, on the server.
+        let search = |objects: Option<&[&str]>, zones: Option<&[&str]>| EventFilter {
+            cameras: None,
+            camera: None,
+            from_ms: 0,
+            to_ms: 20_000,
+            limit: 10,
+            objects: objects.map(|o| o.iter().map(|s| (*s).to_owned()).collect()),
+            zones: zones.map(|z| z.iter().map(|s| (*s).to_owned()).collect()),
+            plate: None,
+        };
+        let ids = |list: Vec<DetectionEvent>| list.iter().map(|e| e.id).collect::<Vec<_>>();
+        let found = db
+            .events(&search(Some(&["person", "dog"]), None))
+            .await
+            .expect("objects");
+        assert_eq!(ids(found), vec![e1.id]);
+        let found = db
+            .events(&search(Some(&["car"]), None))
+            .await
+            .expect("objects");
+        assert!(found.is_empty());
+        let found = db
+            .events(&search(None, Some(&["Allée"])))
+            .await
+            .expect("zones");
+        assert_eq!(ids(found), vec![e1.id]);
+        let found = db
+            .events(&search(None, Some(&["Garage"])))
+            .await
+            .expect("zones");
+        assert!(found.is_empty());
+        // By a part of a plate read on a vehicle of the event.
+        let car = DetectedObject {
+            label: "car".into(),
+            score: 0.8,
+            bbox: Some([0.5, 0.5, 0.9, 0.9]),
+            zone: None,
+            plate: Some("AB123CD".into()),
+            plate_owner: None,
+        };
+        db.set_objects(e2.id, &[car]).await.expect("objects");
+        let by_plate = |plate: &str| EventFilter {
+            plate: Some(plate.to_owned()),
+            ..search(None, None)
+        };
+        let found = db.events(&by_plate("123C")).await.expect("plate");
+        assert_eq!(ids(found), vec![e2.id]);
+        let found = db.events(&by_plate("ZZ999")).await.expect("plate");
+        assert!(found.is_empty());
+        // A wildcard is never a search.
+        let found = db.events(&by_plate("%")).await.expect("plate");
+        assert!(found.is_empty());
         // Ongoing events overlap any later period.
         let later = db
             .events(&EventFilter {
@@ -975,6 +1557,9 @@ mod tests {
                 from_ms: 50_000,
                 to_ms: 60_000,
                 limit: 10,
+                objects: None,
+                zones: None,
+                plate: None,
             })
             .await
             .expect("list");
@@ -987,6 +1572,9 @@ mod tests {
                 from_ms: 4_000,
                 to_ms: 4_500,
                 limit: 10,
+                objects: None,
+                zones: None,
+                plate: None,
             })
             .await
             .expect("list");
@@ -1150,6 +1738,9 @@ mod tests {
                     from_ms: 0,
                     to_ms: 10_000,
                     limit,
+                    objects: None,
+                    zones: None,
+                    plate: None,
                 })
                 .await
                 .expect("events")
@@ -1267,6 +1858,258 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn events_left_open_end_when_rustnvr_was_last_seen() {
+        let dir = tempfile::tempdir().expect("tmp");
+        {
+            let db = Database::open(dir.path()).await.expect("open");
+            db.start_event(&cam("a"), EventKind::Motion, 10_000, 0.1, &[])
+                .await
+                .expect("start");
+            db.start_event(&cam("b"), EventKind::Motion, 50_000, 0.1, &[])
+                .await
+                .expect("start");
+        }
+        // Stopped abruptly; last seen running at 30 s.
+        let db = Database::open_after(dir.path(), Some(30_000))
+            .await
+            .expect("reopen");
+        let all = db
+            .events(&EventFilter {
+                camera: None,
+                cameras: None,
+                from_ms: 0,
+                to_ms: 100_000,
+                limit: 10,
+                objects: None,
+                zones: None,
+                plate: None,
+            })
+            .await
+            .expect("list");
+        let end = |camera: &str| {
+            all.iter()
+                .find(|e| e.camera.as_str() == camera)
+                .and_then(|e| e.end_ms)
+        };
+        assert_eq!(end("a"), Some(30_000));
+        // Started after the last sign of life: ends at its start.
+        assert_eq!(end("b"), Some(50_000));
+    }
+
+    #[tokio::test]
+    async fn bookmarks_round_trip() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let db = Database::open(dir.path()).await.expect("open");
+        let a = db
+            .add_bookmark("jardin", 2_000, "Livraison colis", Some("alice"), 9)
+            .await
+            .expect("add");
+        db.add_bookmark("portail", 1_000, "Facteur", None, 9)
+            .await
+            .expect("add");
+        db.add_bookmark("jardin", 5_000, "Plus tard", None, 9)
+            .await
+            .expect("add");
+        let day = db.bookmarks(0, 5_000, None, 100).await.expect("list");
+        assert_eq!(
+            day.iter().map(|b| b.note.as_str()).collect::<Vec<_>>(),
+            ["Facteur", "Livraison colis"]
+        );
+        let garden = db
+            .bookmarks(0, 10_000, Some("jardin"), 100)
+            .await
+            .expect("list");
+        assert_eq!(garden.len(), 2);
+        assert_eq!(db.bookmark(a.id).await.expect("get"), Some(a.clone()));
+        assert_eq!(a.author.as_deref(), Some("alice"));
+        assert!(db.delete_bookmark(a.id).await.expect("delete"));
+        assert!(!db.delete_bookmark(a.id).await.expect("again"));
+        assert_eq!(db.bookmark(a.id).await.expect("get"), None);
+    }
+
+    #[tokio::test]
+    async fn camera_order_round_trip() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let db = Database::open(dir.path()).await.expect("open");
+        assert!(db.camera_order().await.expect("empty").is_empty());
+        let order = vec![
+            "portail".to_owned(),
+            "jardin".to_owned(),
+            "garage".to_owned(),
+        ];
+        db.set_camera_order(&order).await.expect("set");
+        assert_eq!(db.camera_order().await.expect("get"), order);
+        db.set_camera_order(&order[1..]).await.expect("replace");
+        assert_eq!(db.camera_order().await.expect("get"), &order[1..]);
+        db.set_camera_order(&[]).await.expect("clear");
+        assert!(db.camera_order().await.expect("get").is_empty());
+    }
+
+    #[tokio::test]
+    async fn two_step_login_and_api_tokens() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let db = Database::open(dir.path()).await.expect("open");
+        assert!(db.create_user("anne", "h", "admin", 1).await.expect("user"));
+        assert_eq!(db.user_totp("anne").await.expect("none"), None);
+
+        // On, with two recovery codes; each step and each code works once.
+        let codes = ["c1".to_owned(), "c2".to_owned()];
+        assert!(
+            db.set_user_totp("anne", Some("SECRET"), &codes)
+                .await
+                .expect("on")
+        );
+        assert_eq!(
+            db.user_totp("anne").await.expect("on").as_deref(),
+            Some("SECRET")
+        );
+        assert!(db.users().await.expect("users")[0].totp);
+        assert!(db.use_totp_step("anne", 100).await.expect("step"));
+        assert!(!db.use_totp_step("anne", 100).await.expect("again"));
+        assert!(!db.use_totp_step("anne", 99).await.expect("older"));
+        assert!(db.use_totp_step("anne", 101).await.expect("next"));
+        assert!(db.use_recovery_code("anne", "c1").await.expect("code"));
+        assert!(!db.use_recovery_code("anne", "c1").await.expect("used"));
+        assert_eq!(db.recovery_codes_left("anne").await.expect("left"), 1);
+        // Off: secret and codes forgotten.
+        assert!(db.set_user_totp("anne", None, &[]).await.expect("off"));
+        assert_eq!(db.user_totp("anne").await.expect("off"), None);
+        assert_eq!(db.recovery_codes_left("anne").await.expect("left"), 0);
+        assert!(!db.use_totp_step("anne", 200).await.expect("no secret"));
+
+        // Tokens: found by their hash, revoked by their account only.
+        let id = db
+            .create_api_token("anne", "Home Assistant", "hash1", true, 5)
+            .await
+            .expect("token");
+        let user = db
+            .api_token_user("hash1")
+            .await
+            .expect("get")
+            .expect("found");
+        assert_eq!(
+            (user.username.as_str(), user.role.as_str()),
+            ("anne", "admin")
+        );
+        assert!(user.read_only && user.last_used_ms.is_none());
+        db.touch_api_token(id, 9).await.expect("touch");
+        let list = db.api_tokens("anne").await.expect("list");
+        assert_eq!((list.len(), list[0].last_used_ms), (1, Some(9)));
+        assert!(!db.delete_api_token("bob", id).await.expect("not bob's"));
+        assert!(db.delete_api_token("anne", id).await.expect("revoke"));
+        assert_eq!(db.api_token_user("hash1").await.expect("gone"), None);
+
+        // Removing the account removes its tokens.
+        db.create_api_token("anne", "script", "hash2", false, 6)
+            .await
+            .expect("token");
+        assert!(db.delete_user("anne").await.expect("delete"));
+        assert_eq!(db.api_token_user("hash2").await.expect("gone"), None);
+    }
+
+    #[tokio::test]
+    async fn wall_settings_round_trip() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let db = Database::open(dir.path()).await.expect("open");
+        assert_eq!(db.wall_settings().await.expect("empty"), None);
+        db.set_wall_settings(r#"{"cameras":["a"]}"#)
+            .await
+            .expect("set");
+        db.set_wall_settings(r#"{"cameras":["b"]}"#)
+            .await
+            .expect("replace");
+        assert_eq!(
+            db.wall_settings().await.expect("get").as_deref(),
+            Some(r#"{"cameras":["b"]}"#)
+        );
+    }
+
+    #[tokio::test]
+    async fn journeys_group_events() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let db = Database::open(dir.path()).await.expect("open");
+        assert_eq!(db.journey_settings().await.expect("empty"), None);
+        db.set_journey_settings(r#"{"links":[]}"#)
+            .await
+            .expect("set");
+        assert_eq!(
+            db.journey_settings().await.expect("get").as_deref(),
+            Some(r#"{"links":[]}"#)
+        );
+        let a = db
+            .start_event(&cam("sonnette"), EventKind::Motion, 1_000, 0.2, &[])
+            .await
+            .expect("a");
+        let b = db
+            .start_event(&cam("entree"), EventKind::Motion, 9_000, 0.2, &[])
+            .await
+            .expect("b");
+        let other = db
+            .start_event(&cam("jardin"), EventKind::Motion, 5_000, 0.2, &[])
+            .await
+            .expect("other");
+        db.set_journey(&[a.id, b.id], a.id).await.expect("join");
+        let journey = db.journey_events(a.id).await.expect("journey");
+        let cams: Vec<&str> = journey.iter().map(|e| e.camera.as_str()).collect();
+        assert_eq!(cams, ["sonnette", "entree"]);
+        assert!(journey.iter().all(|e| e.journey == Some(a.id)));
+        assert_eq!(
+            db.event(other.id)
+                .await
+                .expect("get")
+                .expect("some")
+                .journey,
+            None
+        );
+        assert!(db.journey_events(other.id).await.expect("none").is_empty());
+    }
+
+    #[tokio::test]
+    async fn deleting_an_event_keeps_its_journey_together() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let db = Database::open(dir.path()).await.expect("open");
+        let mut ids = Vec::new();
+        for (camera, start) in [("sonnette", 1_000), ("entree", 9_000), ("garage", 20_000)] {
+            let mut e = db
+                .start_event(&cam(camera), EventKind::Motion, start, 0.2, &[])
+                .await
+                .expect("start");
+            e.end_ms = Some(start + 5_000);
+            db.update_event(&e).await.expect("end");
+            ids.push(e.id);
+        }
+        db.set_journey(&ids, ids[0]).await.expect("join");
+        let ongoing = db
+            .start_event(&cam("jardin"), EventKind::Motion, 30_000, 0.2, &[])
+            .await
+            .expect("ongoing");
+        assert_eq!(
+            db.delete_event(ongoing.id).await.expect("del"),
+            EventDeletion::Ongoing
+        );
+        assert_eq!(
+            db.delete_event(999).await.expect("del"),
+            EventDeletion::Missing
+        );
+
+        // The first one goes: the journey is named after the next one.
+        assert_eq!(
+            db.delete_event(ids[0]).await.expect("del"),
+            EventDeletion::Deleted
+        );
+        assert!(db.event(ids[0]).await.expect("get").is_none());
+        let journey = db.journey_events(ids[1]).await.expect("journey");
+        assert_eq!(journey.len(), 2);
+        // One event left: no journey any more.
+        assert_eq!(
+            db.delete_event(ids[2]).await.expect("del"),
+            EventDeletion::Deleted
+        );
+        let left = db.event(ids[1]).await.expect("get").expect("kept");
+        assert_eq!(left.journey, None);
+    }
+
+    #[tokio::test]
     async fn motion_settings_round_trip() {
         let dir = tempfile::tempdir().expect("tmp");
         let db = Database::open(dir.path()).await.expect("open");
@@ -1282,6 +2125,12 @@ mod tests {
             objects: vec!["person".into()],
             masks: Vec::new(),
             lines: Vec::new(),
+            schedule: Vec::new(),
+            mute_notifications: false,
+            timelapse: false,
+            camera_photo: false,
+            camera_photo_width: 1920,
+            no_picture_check: false,
         };
         db.set_motion_settings(&cam("a"), &s).await.expect("set");
         db.set_motion_settings(&cam("a"), &s).await.expect("upsert");
@@ -1292,5 +2141,20 @@ mod tests {
         let json = r#"{"enabled":true,"sensitivity":60,"zones":[{"name":"Z","points":[[0,0],[1,0],[0.5,1]],"sensitivity":40}]}"#;
         let parsed: MotionSettings = serde_json::from_str(json).expect("json");
         assert!(parsed.problems().is_empty());
+        assert!(!parsed.mute_notifications);
+        // Muted notifications are kept; unmuted, the field is not written,
+        // so that an older version still reads the settings.
+        let muted = MotionSettings {
+            mute_notifications: true,
+            ..s.clone()
+        };
+        db.set_motion_settings(&cam("b"), &muted)
+            .await
+            .expect("set");
+        assert_eq!(
+            db.motion_settings().await.expect("get").get("b"),
+            Some(&muted)
+        );
+        assert!(!serde_json::to_string(&s).expect("json").contains("mute"));
     }
 }

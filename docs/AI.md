@@ -27,8 +27,37 @@ puissante ; reportez-vous à leur documentation.
 ## IA intégrée (`onnx`) : sans autre programme
 
 RustNVR peut exécuter lui-même un modèle de détection **YOLOX** au format
-ONNX, avec la bibliothèque `tract` (pur Rust : ni Python, ni DLL, ni carte
-graphique). Aucun modèle n'est fourni avec le programme. Le plus simple :
+ONNX, avec l'un de ces deux moteurs :
+
+- **ONNX Runtime** (2026.11.10), quand sa bibliothèque est installée
+  à côté de RustNVR : l'archive Debian / Proxmox livre `libonnxruntime.so`
+  1.32.0 (version officielle de Microsoft, tirée de son paquet PyPI,
+  empreinte vérifiée par `scripts/fetch-onnxruntime.sh`, licence MIT) dans
+  `/usr/local/lib/rustnvr/`. Elle est chargée au démarrage, rien n'est lié à
+  la compilation. **2 à 4 fois plus rapide** que tract sur le même processeur,
+  avec les mêmes détections (voir « Mesures »).
+- **tract** (pur Rust : ni Python, ni DLL), le moteur de secours : sans la
+  bibliothèque (image Docker pour l'instant), si elle ne se charge pas (le
+  journal dit pourquoi), ou avec `RUSTNVR_ORT_LIB=off`.
+
+Ordre de recherche de la bibliothèque : `RUSTNVR_ORT_LIB` (un chemin, ou
+`off`), `../lib/rustnvr/libonnxruntime.so` à côté du programme,
+`/usr/local/lib/rustnvr/`, `/usr/lib/rustnvr/`. Le moteur utilisé est écrit
+dans le journal (« object recognition model loaded … engine=ONNX Runtime
+threads=4 ») et affiché dans Paramètres → IA (« Calcul : CPU · ONNX
+Runtime »).
+
+ONNX Runtime répartit une image sur **tous les cœurs que RustNVR a le droit
+d'utiliser** (ceux d'un LXC, d'une limite Docker `cpus` ou d'une affinité,
+pas ceux de la machine) : le temps dépend donc du nombre de cœurs (YOLOX-m
+sur le LXC : 790 ms avec 2 cœurs, 320 ms avec 4), alors que tract n'en prend
+qu'un. `RUSTNVR_AI_THREADS=3` (dans `/etc/rustnvr/rustnvr.env`) en fixe le
+nombre, par exemple pour laisser un cœur libre et limiter la chauffe d'un
+Raspberry Pi (82 °C après une minute d'analyses sur ses 4 cœurs). Entre deux
+images, ses fils ne tournent pas à vide (réglage par défaut d'ONNX Runtime
+coupé : il consomme du processeur pour rien sur une machine partagée).
+
+Aucun modèle n'est fourni avec le programme. Le plus simple :
 Paramètres → Intelligence artificielle → « Intégrée » → **Télécharger**
 (YOLOX-nano, 3,7 Mo, licence Apache-2.0) : le serveur le récupère depuis la
 publication officielle, vérifie son empreinte SHA-256
@@ -136,6 +165,9 @@ provider = { type = "deepstack_http", url = "http://127.0.0.1:32168" }
 min_score = 0.5          # confiance minimale (0..1)
 # Plus exigeante la nuit (heure locale du serveur ; à cheval sur minuit si
 # from est plus tard que to) : insectes, pluie et phares en infrarouge.
+# when = "night_vision" : la nuit de chaque caméra est celle qu'elle filme
+# (vision nocturne mesurée sur son image) ; les heures servent tant que ce
+# n'est pas encore mesuré.
 night = { min_score = 0.75, from = "20:00", to = "07:00" }
 labels = ["person", "car", "dog", "cat"]   # vide : toutes les étiquettes
 timeout_seconds = 10
@@ -151,7 +183,13 @@ mot de passe est refusée.
   de large) est analysée, puis une nouvelle image toutes les
   `interval_seconds` (3 s) tant que le mouvement dure et que rien n'est
   reconnu, au plus `max_pictures` images (5) : une personne qui entre dans
-  le champ après le début du mouvement est vue. L'image où l'objet est
+  le champ après le début du mouvement est vue. Ensuite, tant que le
+  mouvement dure encore, une image toutes les `watch_seconds` (30 s ; 0 :
+  plus rien) : la pluie, le vent ou des phares font durer un mouvement de
+  longues minutes (10 min de suite sur une sonnette en infrarouge sous la
+  pluie, 21/11/2026), et quelqu'un qui passe pendant ce temps doit être vu.
+  Avec YOLOX-m sur processeur (≈ 1,3 s par image), c'est ≈ 4 % d'un cœur par
+  caméra concernée, seulement pendant ces mouvements. L'image où l'objet est
   reconnu devient la vignette de l'événement. Pas d'analyse en continu du flux.
 - Les objets retenus (confiance ≥ `min_score`, étiquette dans `labels`)
   sont enregistrés avec l'événement : API (`objects`), WebSocket, message
@@ -174,6 +212,59 @@ requête conforme, filtres par étiquette et confiance, cadres convertis en
 fractions de l'image, objets dans l'API, MQTT et l'interface, comportement
 quand le fournisseur est arrêté.
 
+## Lire les plaques d'immatriculation
+
+Paramètres → Intelligence artificielle → « Lire les plaques
+d'immatriculation » (`[ai] plates = true`), avec deux petits modèles à
+télécharger depuis la même page (`<data_dir>/models/`, empreinte SHA-256
+vérifiée) :
+
+| Modèle | Rôle | Taille | Licence |
+|---|---|---|---|
+| YOLOv9-t 384 de [open-image-models](https://github.com/ankandrew/open-image-models) | trouve la plaque sur le véhicule | 7,8 Mo | MIT |
+| CCT-S v2 de [fast-plate-ocr](https://github.com/ankandrew/fast-plate-ocr) | lit ses lettres et chiffres (plus de 60 pays) | 5,3 Mo | MIT |
+
+Licences : code et poids sous MIT selon leur auteur (réponses dans les
+tickets des deux dépôts) ; le détecteur a été entraîné avec une copie de
+YOLOv9 (GPL-3.0) sur ≈ 11 000 photos collectées sur le web, le lecteur sur
+≈ 600 000 plaques d'une collection privée. Pas d'AGPL ; les données
+d'entraînement ne sont pas publiées. Rien n'est livré avec RustNVR :
+l'utilisateur les télécharge.
+
+Fonctionnement : quand la reconnaissance trouve une voiture, un camion, un
+bus ou une moto (quel que soit le fournisseur, intégré ou HTTP), RustNVR
+prend une image du **flux principal** (1920 pixels de large : celle du
+sous-flux, 640 pixels, donne des plaques d'une trentaine de pixels),
+découpe chaque véhicule (4 au plus, avec une marge de 15 %), y cherche la
+plaque, puis la lit. La plaque (`"plate": "AB123CD"`, lettres et chiffres
+sans tirets) s'ajoute à l'objet du véhicule : dans l'événement, l'API, MQTT
+et les webhooks (`{plaque}`). Événements → « Plaque » cherche un morceau de
+plaque (`GET /events?plate=AB-123`).
+
+**Plaques connues** (même page, `[[ai.known_plates]]` avec `plate` et
+`name`, 500 au plus) : une plaque lue qui en fait partie (tirets, espaces et
+casse ignorés) porte son nom, `plate_owner` dans l'objet (« AB-123-CD
+(Paul) » dans l'interface, `{plaque}` et `{objets}` des notifications,
+MQTT). Gardées dans `ai.ui.toml`, donc dans les sauvegardes de la
+configuration.
+
+Une plaque n'est gardée que si elle est entière (pas coupée par le bord de
+l'image), large d'au moins 60 pixels, longue d'au moins 5 caractères, et si
+chaque caractère est lu avec une probabilité d'au moins 0,95 : mieux vaut
+rien qu'une plaque fausse.
+
+Essai (24/11, 89 photos libres de Wikimedia Commons avec des plaques
+françaises, YOLOX-s pour les véhicules) : 86 lectures, une cinquantaine de
+plaques différentes, toutes justes sauf deux lectures incomplètes (une
+plaque cachée en partie par un poteau, une vieille plaque abîmée). Avant
+les règles ci-dessus, au seuil 0,9 : une plaque coupée par le bord, un
+chiffre mal lu (`3069SX25` pour `0069SX25`) et des plaques belges de
+moins de 50 pixels douteuses. Temps pour lire les véhicules d'une image
+(2 cœurs de la VM de test) : **146 ms** médiane avec ONNX Runtime, ≈ 950 ms
+avec tract (image Docker), mêmes plaques lues avec les deux.
+⚠ Pas encore essayé sur de vraies caméras : de nuit (infrarouge, reflets
+de la plaque), en mouvement et de biais, la lecture sera moins bonne.
+
 ## Rejouer l'IA sur de vraies images
 
 Paramètres → Intelligence artificielle → « Garder les images analysées » :
@@ -194,8 +285,11 @@ parking : « rien » devient quatre voitures), noms de fichiers piégés refusé
 
 ## Carte graphique (GPU)
 
-La reconnaissance intégrée calcule **toujours sur le processeur**, un cœur
-par image : tract, le moteur en Rust pur, n'utilise pas de carte graphique.
+La reconnaissance intégrée calcule **toujours sur le processeur** : tract
+n'utilise pas de carte graphique, et ONNX Runtime est livré sans (il prend
+alors tous les cœurs pour une image). Essai du 22/11 sur la puce Intel HD 530
+d'un i5-6500 avec OpenVINO : YOLOX-m en 151 ms au lieu de 343 ms sur le
+processeur ; pas encore proposé (bibliothèques OpenVINO de 200 Mo de plus).
 Les images sont analysées **une à la fois**, sur un seul fil : quand
 plusieurs caméras bougent ensemble, leurs images attendent leur tour. C'est ce
 qui garde la mémoire au niveau du modèle (YOLOX-l : 474 Mio contre 617 Mio
