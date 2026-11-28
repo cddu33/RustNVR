@@ -271,7 +271,7 @@ function CoralPanel({ v, device, disabled, onDevice }: { v: AiView; device: stri
       ) : (
         <p className="text-xs text-warn">
           {v.edgetpu_runtime_error}
-          {t(' — installez TensorFlow Lite (libtensorflowlite_c.so, livré avec RustNVR) et libedgetpu (paquet libedgetpu1-std) : voir docs/AI.md.', ' — install TensorFlow Lite (libtensorflowlite_c.so, shipped with RustNVR) and libedgetpu (libedgetpu1-std package): see docs/AI.md.')}
+          {t(' — TensorFlow Lite et libedgetpu sont livrés avec l’archive Debian / Proxmox et l’image Docker ; installé autrement : voir docs/AI.md, « Google Coral ».', ' — TensorFlow Lite and libedgetpu ship with the Debian / Proxmox archive and the Docker image; installed another way: see docs/AI.md, « Google Coral ».')}
         </p>
       )}
       {corals.length === 0 ? (

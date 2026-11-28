@@ -5,6 +5,18 @@ précautions) sont sur la page de chaque
 [release](https://github.com/Guiyomee/RustNVR/releases). Versions
 « calendrier » : année.mois.numéro dans le mois.
 
+## Prochaine version (non publiée)
+
+### Nouveautés
+- **IA sur Google Coral** (Edge TPU, clé USB ou carte PCIe / M.2), sans
+  CodeProject.AI ni autre programme : nouveau fournisseur « Google Coral »
+  dans Paramètres → Intelligence artificielle, avec le modèle SSDLite
+  MobileDet de Frigate à télécharger (empreinte vérifiée), les Coral vus par
+  RustNVR et s'il a le droit de les ouvrir. TensorFlow Lite 2.17.1 et
+  libedgetpu sont livrés dans l'archive Debian / Proxmox et l'image Docker.
+  Un Coral débranché est rouvert tout seul une fois rebranché. Proxmox :
+  `rustnvr-lxc.sh --coral` le transmet au conteneur. Voir docs/AI.md.
+
 ## 2026.11.11 (2026-11-28)
 
 ### Nouveautés

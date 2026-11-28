@@ -116,7 +116,16 @@ unsafe fn symbol<T: Copy>(library: &Library, path: &Path, name: &str) -> Result<
     let found: Result<Symbol<T>, _> = unsafe { library.get(bytes.as_slice()) };
     found
         .map(|s| *s)
-        .map_err(|e| format!("{}: no {name} ({e})", path.display()))
+        .map_err(|e| format!("{}: no {name} ({})", path.display(), detail(&e)))
+}
+
+/// A loading error with its cause (`dlopen failed: libx.so: cannot open
+/// shared object file…`).
+fn detail(e: &libloading::Error) -> String {
+    match std::error::Error::source(e) {
+        Some(cause) => format!("{e}: {cause}"),
+        None => e.to_string(),
+    }
 }
 
 /// Opens the shared library at `path`.
@@ -127,7 +136,7 @@ fn open_library(path: &Path) -> Result<Library, String> {
     // administrator (environment variables, RustNVR's own folders, the
     // system's).
     unsafe { Library::open(Some(path), RTLD_NOW | RTLD_LOCAL) }
-        .map_err(|e| format!("cannot load {}: {e}", path.display()))
+        .map_err(|e| format!("cannot load {}: {}", path.display(), detail(&e)))
 }
 
 /// Where a library is looked for: the variable `var` (a path), the folders
@@ -218,7 +227,7 @@ impl EdgeTpu {
     fn load() -> Result<Self, String> {
         let (library, path) = first_library(
             candidates("RUSTNVR_EDGETPU_LIB", EDGETPU),
-            "Edge TPU runtime (libedgetpu.so.1, package libedgetpu1-std)",
+            "Edge TPU runtime (libedgetpu.so.1, package libedgetpu1-max or -std)",
         )?;
         let l = &library;
         let p = path.as_path();
