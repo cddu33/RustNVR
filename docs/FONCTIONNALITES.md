@@ -9,14 +9,22 @@ résumé est dans le [README](../README.fr.md) ; les limites connues aussi.
   erreurs listées en une fois, clés inconnues refusées).
 - Client RTSP [Retina](https://crates.io/crates/retina) : TCP (défaut) ou UDP
   (expérimental), H.264 et H.265, authentification Basic (testée) et Digest
-  (fournie par Retina, pas encore testée).
+  (fournie par Retina, pas encore testée). Retina est une copie corrigée
+  (`crates/retina/PATCH.md`) : les zéros non échappés dans un NAL (Tapo
+  C200 v2) sont gardés comme le fait FFmpeg ; un serveur qui change
+  d'identifiant de session à chaque SETUP (go2rtc) est accepté.
 - Une supervision par caméra : délais d'attente, détection de flux bloqué,
   reconnexion avec backoff exponentiel et gigue.
 - Enregistrement continu en fMP4 (`avc1`/`hvc1`), segments coupés sur image
   clé, nouveaux segments sur changement de paramètres, reconnexion, perte
   d'images ou saut d'horodatage.
 - Écriture sûre : `.mp4.part` → `fsync` → renommage ; récupération
-  automatique au démarrage (troncature au dernier fragment complet).
+  automatique au démarrage (troncature au dernier fragment complet), et 5 min
+  après le retour d'un NAS pour le segment interrompu par sa panne ; la fin
+  de ce segment continue sur le disque local (synchronisation du NAS toutes
+  les 5 s, ces 5 s gardées en mémoire). Après un
+  arrêt brutal, un événement en cours se termine au dernier signe de vie de
+  RustNVR (à 15 s près) — testés ; ⚠ pas encore avec une vraie coupure.
 - Erreurs d'écriture (disque plein) : segment sauvé jusqu'au dernier fragment
   complet, reprise différée.
 - Commandes `probe` (test de connexion), `check-config`, `recover`, `health`
@@ -25,8 +33,12 @@ résumé est dans le [README](../README.fr.md) ; les limites connues aussi.
   rendu administrateur).
 - Sauvegarde et restauration de la configuration (Paramètres → Sauvegarde) :
   un fichier chiffré par une phrase secrète (caméras et leurs mots de passe,
-  stockage, MQTT, IA, webhooks, zones et lignes), restauré avec un aperçu,
-  fichier par fichier.
+  stockage, MQTT, IA, webhooks, zones et lignes, mur, flèches des trajets),
+  restauré avec un aperçu,
+  fichier par fichier. Sauvegarde automatique (chaque jour, semaine…) dans
+  le dossier `.rustnvr-backups` du NAS ou du disque local, les dernières
+  gardées ; jamais dans le point de montage d'un NAS absent (testé sur un
+  dossier temporaire, ⚠ pas encore sur le NAS).
 - Ajout, modification et suppression de caméras depuis l'interface Web, sans
   redémarrage, avec test de connexion et aperçu en direct. Elles sont stockées
   dans `cameras.ui.toml` (à côté de `config.toml`, lisible par son seul
@@ -35,9 +47,11 @@ résumé est dans le [README](../README.fr.md) ; les limites connues aussi.
   ajoutée depuis l'interface n'enregistre pas par défaut.
 - Caméras motorisées (ONVIF PTZ) : flèches et zoom à maintenir, vitesse et
   positions enregistrées (rappel, ajout, suppression) dans le direct, réservés
-  aux administrateurs ; sélecteur « Position PTZ » dans Home Assistant. Il
+  aux administrateurs ; sélecteur « Position PTZ » et boutons « PTZ gauche /
+  droite / haut / bas / zoom » (un court mouvement par appui) dans Home
+  Assistant (⚠ boutons pas encore essayés dans un vrai Home Assistant). Il
   suffit de régler le port ONVIF de la caméra (essayé sur deux caméras
-  motorisées ; une EZVIZ n'applique pas le pivotement gauche / droite en ONVIF).
+  motorisées, dont une EZVIZ, gauche / droite compris depuis le 21/11).
 - Webcams USB (V4L2) sans programme en plus : choisies dans la liste des
   webcams du serveur, encodées en H.264 par FFmpeg (sur la carte graphique si
   elle sert aux conversions) ou copiées quand elles envoient du H.264 ;
@@ -68,6 +82,22 @@ résumé est dans le [README](../README.fr.md) ; les limites connues aussi.
   (`storage.ui.toml`) ou dans `config.toml`.
 - Relecture HLS : les segments qui se suivent sont lus sans pause (hls.js, HLS
   natif sur Safari), synchronisation de plusieurs caméras, vitesses ×1 à ×8.
+  Signets sur la timeline (une note sur un moment, liste « Signets du
+  jour ») ; objets reconnus marqués en vert sur la timeline, vignette au
+  survol (⚠ pas encore essayés dans un navigateur).
+- Page Vidéos (depuis la 2026.11.11) : les enregistrements d'une caméra
+  par jour, en vignettes (première image faite par FFmpeg une fois, gardée
+  une semaine), à regarder ou ouvrir dans Lecture — vignette testée sur un
+  vrai enregistrement ; ⚠ page pas encore essayée dans un navigateur.
+- Suppression à la main (administrateurs, avec confirmation, depuis la
+  2026.11.11) : un enregistrement (Vidéos), un événement (Événements, sa
+  vidéo reste), une image gardée de l'IA (Images) ; jamais dans une période
+  protégée — testé par l'API et le stockage ; ⚠ corbeilles pas encore
+  essayées dans un navigateur.
+- Ordre des caméras gardé par le serveur (glisser les vignettes de la vue
+  d'ensemble) : le même sur tous les appareils, pour tous les comptes et sur
+  toutes les pages — testé par l'API ; ⚠ glisser-déposer pas encore essayé
+  dans un navigateur.
 - Interface Web (React) servie par RustNVR : vue d'ensemble, caméras et état
   RTSP, lecture des enregistrements avec timeline, stockage, paramètres ;
   direct vidéo sans réencodage (≈ 0,5 s de latence mesurée en local) ; option
@@ -80,13 +110,38 @@ résumé est dans le [README](../README.fr.md) ; les limites connues aussi.
   « Détection ») : FFmpeg décode le sous-flux en petites images grises
   (320 px, 5 images/s), comparées à un fond adaptatif ; zones polygonales avec
   sensibilité par zone, changements d'éclairage ignorés. Événements en base
-  SQLite avec vignette, page Événements, timeline, captures JPEG à la demande.
+  SQLite avec vignette, page Événements (jusqu'à 30 jours, recherche par
+  objet et par zone faite par le serveur), timeline, captures JPEG à la
+  demande. Programmation horaire par caméra : jours et heures où la
+  détection compte (et où une caméra « sur mouvement » enregistre).
   Coût mesuré : 2,4 % d'un cœur pour FFmpeg sur un sous-flux H.265 768×432.
 - IA optionnelle, désactivée par défaut et sans modèle fourni : l'image de
   chaque événement est analysée par un modèle YOLOX exécuté par RustNVR
-  (31 ms par image, sans autre programme) ou envoyée à un serveur DeepStack /
+  (31 ms par image, sans autre programme ; avec ONNX Runtime, livré dans
+  l'archive Debian / Proxmox, 2 à 4 fois plus vite que tract : testé sur la
+  VM et un Raspberry Pi 4, ⚠ pas encore sur le LXC) ou envoyée à un serveur DeepStack /
   CodeProject.AI (objets reconnus dans l'API, MQTT et l'interface) ; un seuil
-  plus exigeant la nuit est possible ([AI.md](AI.md)).
+  plus exigeant la nuit est possible, à heures fixes ou dès que la caméra
+  passe en vision nocturne ([AI.md](AI.md)).
+- IA sur **Google Coral** (USB ou PCIe), sans autre programme : modèle SSD
+  MobileDet (celui de Frigate) exécuté par TensorFlow Lite 2.17.1 et
+  libedgetpu, livrés dans l'archive et l'image Docker ; Coral rouvert seul
+  après un débranchement ; Proxmox : `rustnvr-lxc.sh --coral`
+  ([AI.md](AI.md#google-coral-edgetpu--lia-sur-edge-tpu-sans-autre-programme)).
+  Chaîne TensorFlow Lite vérifiée sur processeur ; ⚠ pas encore sur un vrai
+  Coral.
+- IA intégrée sur **carte graphique** : NVIDIA (CUDA 13, ONNX Runtime GPU)
+  ou Intel (OpenVINO), le processeur en secours, réglage « Calcul »
+  (automatique par défaut) ; `rustnvr-update --gpu openvino|cuda`, images
+  Docker `-openvino` / `-cuda` ([AI.md](AI.md#carte-graphique-gpu)).
+  OpenVINO vérifié sur processeur (mêmes détections) ; ⚠ pas encore sur une
+  vraie carte graphique.
+- Lecture des plaques d'immatriculation (facultative, deux petits modèles
+  MIT à télécharger) : sur une image du flux principal, la plaque de chaque
+  véhicule reconnu va dans l'événement, l'API, MQTT et les webhooks
+  (`{plaque}`), et se cherche dans Événements. Essayée sur 89 photos de
+  plaques françaises (86 lectures, toutes justes sauf deux incomplètes ;
+  146 ms par image avec ONNX Runtime) ; ⚠ pas encore sur de vraies caméras.
 - Stockage S3 (Amazon, MinIO, Backblaze, Wasabi…) et SFTP : les segments
   sont écrits dans un dossier d'attente local puis envoyés un par un
   (reprise automatique après une coupure, rien n'est perdu au redémarrage) ;
@@ -102,6 +157,15 @@ résumé est dans le [README](../README.fr.md) ; les limites connues aussi.
   de série, dans « Informations techniques » et sur l'appareil Home
   Assistant) — testés de bout en bout contre une caméra ONVIF simulée ; ⚠ pas
   encore sur une vraie caméra.
+- Photo pleine résolution de la caméra (ONVIF `GetSnapshotUri`, au choix par
+  caméra) pour l'image des événements, l'IA et les notifications, avec repli
+  sur l'image du sous-flux ; la photo de chaque profil est essayée et la
+  plus grande gardée ; taille au choix (1280, 1920 px ou taille d'origine) ; bouton « Essayer » — tests (adresse de la
+  photo, plus grande photo, HTTP Digest de la RFC 2617 et Basic, refus, réponse qui n'est pas
+  un JPEG, réduction à 1920 px et masques avec FFmpeg) ; essayé sur une
+  EZVIZ H8c, qui ne donne que 768×432 en ONVIF (limite de la caméra), et
+  sur une sonnette Reolink PoE : 1920×1440 (port HTTP à ouvrir) ; ⚠ Tapo et
+  Imou pas encore.
 - Pause d'une caméra (page de la caméra, liste des caméras, interrupteur
   « Caméra active » de Home Assistant) : ni connexion, ni enregistrement, ni
   détection jusqu'à la reprise ou au redémarrage de RustNVR (jamais
@@ -119,11 +183,68 @@ résumé est dans le [README](../README.fr.md) ; les limites connues aussi.
   dernier mouvement par caméra ; commandes : mode d'enregistrement, événement
   manuel, capture tout de suite, pause de la détection sur toutes les caméras
   (mode présent / absent) ([MQTT.md](MQTT.md)).
+- Notifications coupées pour une seule caméra (onglet Détection, ou
+  interrupteur « Notifications » dans Home Assistant), sans toucher à son
+  enregistrement ; les pannes passent toujours (⚠ pas encore essayé avec
+  un vrai webhook ni dans Home Assistant).
+- Notifications (Paramètres → Webhooks) : webhook JSON, Discord, ntfy et
+  Telegram, pour les mouvements, objets reconnus, passages de ligne et les
+  pannes (stockage, caméra hors ligne, image figée ou masquée, erreur
+  d'enregistrement, IA en panne après 3 échecs de suite ; ⚠ l'image figée ou
+  masquée et l'IA en panne pas encore essayées sur de vraies caméras) ; messages
+  personnalisés, au plus une notification toutes les X minutes par caméra,
+  programmation horaire (les pannes passent toujours) et, pour Discord, ntfy
+  et Telegram, une courte vidéo de l'événement en second message (H.264,
+  masques compris ; conversion vérifiée avec FFmpeg, ⚠ pas encore reçue sur
+  un vrai téléphone).
 - Interface dans la barre latérale de Home Assistant (ingress), avec l'app
-  « RustNVR Proxy » de ce dépôt
-  ([HOME_ASSISTANT.md](HOME_ASSISTANT.md#interface-dans-home-assistant)).
+  « RustNVR Proxy » (dépôt RustNVR-HomeAssistant depuis la 2026.11.11)
+  ([wiki](https://github.com/Guiyomee/RustNVR/wiki/FR-Home-Assistant)) ;
+  depuis l'app 1.1.0, page d'ouverture au choix (`page`) et panneau visible
+  par les comptes Home Assistant non administrateurs, ouvert seulement si
+  RustNVR demande une connexion ou aux comptes de l'option `users` (testé
+  avec nginx dans un conteneur, ⚠ pas encore dans un vrai Home Assistant).
+- App Home Assistant « RustNVR » (bêta, x86-64 et ARM 64 bits, dépôt
+  RustNVR-HomeAssistant) : RustNVR lui-même dans Home Assistant OS, sur
+  l'image Docker de la même version ; mot de passe admin en option,
+  enregistrements dans `/media/rustnvr`, MQTT de Mosquitto branché au
+  premier démarrage, interface par ingress (essayée dans un vrai Home
+  Assistant OS x86-64 avec l'image de test Gitea le 26/11 ; ⚠ pas encore
+  sur un Raspberry Pi).
+- Mur d'écrans : toucher une caméra l'affiche seule, avec son son, et la
+  toucher encore ramène au mur (⚠ pas encore essayé dans un navigateur).
+- Mur d'écrans, réglage général gardé sur le serveur (caméras, nombre par
+  ligne, agrandissement), le même sur tous les écrans et dans Home
+  Assistant ; une adresse avec ses propres réglages reste possible (⚠ pas
+  encore essayé dans un navigateur).
+- Trajets entre caméras (Paramètres → Trajets) : des flèches « de → vers »
+  avec un délai maximal ; les événements où l'IA reconnaît la même sorte
+  d'objet sur des caméras reliées forment un trajet, une seule carte dans
+  Événements, relu caméras côte à côte dans Lecture ; au choix de chaque
+  notification, un seul message par trajet avec sa vidéo (caméras à la
+  suite, bandeau « caméra · heure », son des caméras qui en ont) ; export en un seul MP4 ; MQTT
+  `<p>/journey` (tests du
+  regroupement, des notifications et une vraie conversion FFmpeg de la
+  vidéo ; ⚠ pas encore avec de vraies caméras, un vrai téléphone ni dans un
+  navigateur).
+- Mise à jour en un clic pour une installation faite par `install.sh`
+  (Debian, Proxmox) : un service root séparé télécharge, vérifie et installe
+  la version demandée ; sous Docker, les commandes à lancer (⚠ unité
+  systemd pas encore essayée sur un vrai LXC).
+- ARM 64 bits (2026.11.11) : archive `linux-aarch64` compilée en croisé
+  depuis Debian 12 par `release.sh` (mise à jour d'un Raspberry Pi 4 sous
+  Raspberry Pi OS 13 essayée, ONNX Runtime compris), image Docker
+  amd64 + arm64 (programme compilé en croisé, image finale par
+  architecture) ; ⚠ pas encore : installation neuve sur un Pi, hôte
+  Proxmox ARM, workflows GitHub (runner ARM, image arm64 publiée).
+- Page d'accueil au choix par navigateur (Paramètres → Général : vue
+  d'ensemble, mur d'écrans, événements, images ou lecture ; ⚠ pas encore
+  essayée dans un navigateur).
 - API REST `/api/v1` et WebSocket temps réel
-  ([API_CONTRACT.md](../API_CONTRACT.md)) ; comptes administrateur / lecteur
+  ([API_CONTRACT.md](../API_CONTRACT.md)) ; double authentification (code
+  TOTP d'une application, codes de secours) et jetons d'API par appareil, en
+  lecture seule ou complets (⚠ interface pas encore essayée dans un
+  navigateur) ; comptes administrateur / lecteur
   avec page de connexion (mots de passe Argon2, sessions par cookie, blocage
   après 5 essais manqués), HTTP Basic pour les scripts. Un lecteur peut être
   limité à certaines caméras (les autres n'existent pas pour lui) et n'a ni
@@ -146,7 +267,10 @@ Horodatage UTC du début du segment. Les fichiers sont décodés sans erreur par
 FFmpeg (vérifié avec `ffprobe -count_frames`) et exportables sans réencodage :
 `ffmpeg -i segment.mp4 -c copy export.mp4`. Depuis l'interface, le bouton
 « Exporter » de la page Lecture fait un seul MP4 d'une période choisie (copié
-tel quel, ou converti en H.264 pour un lecteur sans H.265). La lecture dans le
+tel quel, ou converti en H.264 pour un lecteur sans H.265). Par caméra, un
+time-lapse quotidien au choix (une image par minute, 720p, gardé 30 jours dans
+`.timelapse/`) se regarde dans l'onglet Enregistrements — testé par les tests
+unitaires seulement, ⚠ pas encore sur une vraie journée. La lecture dans le
 navigateur est vérifiée dans Edge pour le H.264 (page Lecture) ; Edge sur la
 machine de test ne décode pas le H.265.
 

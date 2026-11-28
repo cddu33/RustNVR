@@ -5,6 +5,7 @@ import { AuditLog } from '../components/settings/AuditLog'
 import { useIsViewer } from '../auth/AuthGate'
 import { BackupSettings } from '../components/settings/BackupSettings'
 import { GeneralSettingsForm } from '../components/settings/GeneralSettingsForm'
+import { JourneySettingsForm } from '../components/settings/JourneySettings'
 import { RestreamSettings } from '../components/settings/RestreamSettings'
 import { LogsViewer } from '../components/settings/LogsViewer'
 import { MqttSettings } from '../components/settings/MqttSettings'
@@ -17,6 +18,8 @@ import { formatBytes, formatDuration, formatNumber, formatPercent } from '../lib
 import type { SystemInfo } from '../types/api'
 import { useLocation } from '../lib/router'
 import { useTheme } from '../lib/theme'
+import { ACCENT_PRESETS, accentColors, useAccent } from '../lib/accent'
+import { HOME_PAGES, useHomePage } from '../lib/home'
 import { Segmented } from '../components/ui/Tabs'
 import { lang, setLang, t } from '../lib/i18n'
 
@@ -28,6 +31,7 @@ type Category =
   | 'cameras'
   | 'recording'
   | 'motion'
+  | 'journeys'
   | 'ai'
   | 'storage'
   | 'mqtt'
@@ -42,6 +46,7 @@ const CATEGORIES: { key: Category; label: string }[] = [
   { key: 'cameras', label: t('Caméras', 'Cameras') },
   { key: 'recording', label: t('Enregistrement', 'Recording') },
   { key: 'motion', label: t('Détection de mouvement', 'Motion detection') },
+  { key: 'journeys', label: t('Trajets', 'Journeys') },
   { key: 'ai', label: t('Intelligence artificielle', 'Artificial intelligence') },
   { key: 'storage', label: t('Stockage', 'Storage') },
   { key: 'mqtt', label: 'MQTT / Home Assistant' },
@@ -70,6 +75,66 @@ function ThemeSetting() {
   )
 }
 
+const PRESET_LABELS: Record<string, string> = {
+  copper: t('Cuivre', 'Copper'),
+  blue: t('Bleu', 'Blue'),
+  teal: t('Turquoise', 'Teal'),
+  green: t('Vert', 'Green'),
+  violet: t('Violet', 'Violet'),
+  rose: t('Rose', 'Pink'),
+}
+
+/** Accent color: a preset, or any color picked. */
+function AccentSetting() {
+  const [accent, setAccent] = useAccent()
+  const custom = accent.startsWith('#')
+  const light = document.documentElement.dataset.theme === 'light'
+  return (
+    <div className="flex flex-wrap items-center gap-2" role="radiogroup" aria-label={t('Couleur', 'Color')}>
+      {ACCENT_PRESETS.map((p) => {
+        const on = accent === p.id
+        return (
+          <button
+            key={p.id}
+            type="button"
+            role="radio"
+            aria-checked={on}
+            title={PRESET_LABELS[p.id]}
+            aria-label={PRESET_LABELS[p.id]}
+            onClick={() => setAccent(p.id)}
+            className={`size-8 rounded-full border-2 ${on ? 'border-fg' : 'border-transparent'}`}
+            style={{ background: accentColors(p.id, light).accent }}
+          />
+        )
+      })}
+      <label className={`relative inline-flex h-8 items-center gap-2 rounded-full border-2 px-2 text-xs ${custom ? 'border-fg' : 'border-line'}`}>
+        <span className="size-5 rounded-full border border-line" style={{ background: custom ? accentColors(accent, light).accent : 'conic-gradient(#e08a4e, #5b9cf2, #4cc38a, #a78bfa, #f27aaf, #e08a4e)' }} aria-hidden />
+        {t('Autre…', 'Other…')}
+        <input
+          type="color"
+          aria-label={t('Choisir une couleur', 'Pick a color')}
+          className="absolute inset-0 cursor-pointer opacity-0"
+          value={custom ? accent : '#e08a4e'}
+          onChange={(e) => setAccent(e.target.value.toLowerCase())}
+        />
+      </label>
+    </div>
+  )
+}
+
+function HomePageSetting() {
+  const [home, setHome] = useHomePage()
+  return (
+    <select aria-label={t("Page d'accueil", 'Home page')} className="h-8 rounded-md border border-line bg-bg-2 px-2 text-sm" value={home} onChange={(e) => setHome(e.target.value)}>
+      {HOME_PAGES.map((p) => (
+        <option key={p.to} value={p.to}>
+          {p.label}
+        </option>
+      ))}
+    </select>
+  )
+}
+
 /** A viewer account changes nothing: its preferences and its password only. */
 const VIEWER_CATEGORIES: { key: Category; label: string }[] = [
   { key: 'general', label: t('Général', 'General') },
@@ -92,6 +157,9 @@ function Section({ category }: { category: Category }) {
           <SettingRow label={t('Thème', 'Theme')} help={t('Retenu par ce navigateur. « Système » suit le réglage clair ou sombre de l’appareil.', 'Kept by this browser. « System » follows the light or dark setting of the device.')}>
             <ThemeSetting />
           </SettingRow>
+          <SettingRow label={t('Couleur', 'Color')} help={t('Boutons, sélection et liens. Retenue par ce navigateur ; ajustée au thème pour rester lisible.', 'Buttons, selection and links. Kept by this browser; adjusted to the theme to stay readable.')}>
+            <AccentSetting />
+          </SettingRow>
           <SettingRow label={t('Langue', 'Language')} help={t('Retenue par ce navigateur ; la page se recharge. Les messages venant du serveur (erreurs, journal) restent en français.', 'Kept by this browser; the page reloads. Messages coming from the server (errors, log) stay in French.')}>
             <Segmented
               label={t('Langue', 'Language')}
@@ -102,6 +170,9 @@ function Section({ category }: { category: Category }) {
               value={lang()}
               onChange={setLang}
             />
+          </SettingRow>
+          <SettingRow label={t("Page d'accueil", 'Home page')} help={t("Page ouverte par ce navigateur à l'adresse de RustNVR, par exemple le mur d'écrans pour un écran qui lui est réservé. Le menu « Vue d'ensemble » y mène toujours.", "Page this browser opens at RustNVR's address, for instance the video wall on a screen kept for it. The « Overview » menu still leads to the overview.")}>
+            <HomePageSetting />
           </SettingRow>
         </SettingsSection>
       )
@@ -142,6 +213,16 @@ function Section({ category }: { category: Category }) {
             {cameras.filter((c) => c.motion.active).map((c) => c.name).join(', ') || 'aucun'}
           </SettingRow>
           <GeneralSettingsForm section="motion" />
+        </SettingsSection>
+      )
+    case 'journeys':
+      return (
+        <SettingsSection
+          title={t('Trajets entre caméras', 'Journeys between cameras')}
+          description={t("Indiquez quelle caméra peut suivre quelle autre (« Sonnette → Entrée »). Quand l'IA reconnaît le même objet sur une caméra puis sur la suivante dans le délai, les deux événements forment un seul trajet, affiché d'un bloc dans Événements et relu caméras côte à côte. Il faut l'IA : sans objet reconnu, pas de trajet.", "Tell which camera may follow which other (« Doorbell → Entrance »). When the AI recognizes the same object on a camera then on the next one within the delay, both events make one journey, shown as one block in Events and played back cameras side by side. It needs the AI: no recognized object, no journey.")}
+          available={cap('journeys')}
+        >
+          <JourneySettingsForm />
         </SettingsSection>
       )
     case 'ai':

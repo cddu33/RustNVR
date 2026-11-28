@@ -1,5 +1,11 @@
 # RustNVR
 
+[![Stars](https://img.shields.io/github/stars/Guiyomee/RustNVR?style=flat&logo=github)](https://github.com/Guiyomee/RustNVR/stargazers)
+[![Téléchargements](https://img.shields.io/github/downloads/Guiyomee/RustNVR/total?style=flat&label=t%C3%A9l%C3%A9chargements)](https://github.com/Guiyomee/RustNVR/releases)
+[![Version](https://img.shields.io/github/v/release/Guiyomee/RustNVR?style=flat&label=version)](https://github.com/Guiyomee/RustNVR/releases/latest)
+[![Licence](https://img.shields.io/badge/licence-PolyForm%20Noncommercial-orange?style=flat)](#licence)
+[![Discord](https://img.shields.io/badge/Discord-rejoindre-5865F2?style=flat&logo=discord&logoColor=white)](https://discord.gg/6aDKTM6pXY)
+
 <img src="web/public/favicon.svg" width="96" height="96" alt="Logo RustNVR : un objectif de caméra à anneau cuivre">
 
 [English](README.md) · **Français**
@@ -33,15 +39,18 @@ caméras et des événements fictifs, sans rien installer.
 - **Home Assistant** par MQTT, sans intégration à installer : mouvement,
   objets reconnus, état, enregistrement, dernière image, position PTZ ; et
   toute l'interface dans la barre latérale de Home Assistant (app « RustNVR
-  Proxy »).
+  Proxy » de
+  [RustNVR-HomeAssistant](https://github.com/Guiyomee/RustNVR-HomeAssistant)).
 - **Une seule connexion à la caméra** : RustNVR peut republier ses flux en
   RTSP, sans les convertir, pour Home Assistant, Frigate ou VLC.
-- **Où vous voulez** : Docker, conteneur LXC Proxmox en une commande, ou
-  service sur Debian / Ubuntu.
+- **Où vous voulez** : Docker, conteneur LXC Proxmox en une commande,
+  service sur Debian / Ubuntu, ou (depuis la 2026.11.11, en bêta) app de
+  Home Assistant OS ; depuis la 2026.11.11, aussi sur ARM 64 bits
+  (Raspberry Pi 4 et 5).
 
 ## Installation
 
-**Docker** (image `ghcr.io/guiyomee/rustnvr`, Linux x86-64) :
+**Docker** (image `ghcr.io/guiyomee/rustnvr`, Linux x86-64 et ARM 64 bits) :
 
 ```sh
 mkdir rustnvr && cd rustnvr
@@ -77,8 +86,9 @@ le **[wiki](https://github.com/Guiyomee/RustNVR/wiki)** : [Docker](https://githu
 - Direct dans le navigateur (≈ 0,5 s de retard), mur d'écrans, relecture avec
   timeline et plusieurs caméras synchronisées, exports MP4.
 - Détection de mouvement avec zones, reconnaissance d'objets optionnelle
-  (YOLOX intégré, ou DeepStack / CodeProject.AI), plus exigeante la nuit si
-  on le souhaite.
+  (YOLOX intégré, sur le processeur, une carte graphique NVIDIA ou Intel, ou
+  un Google Coral USB ou PCIe ; ou DeepStack / CodeProject.AI), plus
+  exigeante la nuit si on le souhaite.
 - Caméras motorisées (ONVIF PTZ), webcams USB, conversion sur la carte
   graphique (VAAPI, NVENC) pour les navigateurs sans H.265.
 - Comptes administrateur / lecteur, HTTPS intégré, webhooks, API REST,
@@ -156,16 +166,36 @@ Référence : [MQTT](docs/MQTT.md) ·
 ## Soutenir
 
 Un retour, une caméra qui ne marche pas, une idée : ouvrez une
-[issue](https://github.com/Guiyomee/RustNVR/issues). Et si RustNVR vous
+[issue](https://github.com/Guiyomee/RustNVR/issues) ou demandez sur
+[Discord](https://discord.gg/6aDKTM6pXY). Et si RustNVR vous
 rend service : [un café sur Ko-fi](https://ko-fi.com/Q4Z62AA835).
 
 ## Licence
 
-Au choix : [MIT](LICENSE-MIT) ou [Apache 2.0](LICENSE-APACHE).
+RustNVR est publié **avec son code source** sous la
+[licence PolyForm Noncommercial 1.0.0](LICENSE), depuis la version
+2026.11.10 :
+
+- **gratuit pour tout usage non commercial** : chez soi, dans un homelab,
+  pour une association, l'enseignement ou la recherche ; on peut le lire, le
+  modifier et le partager, en gardant la ligne `Required Notice` de
+  [LICENSE](LICENSE) ;
+- **tout usage commercial demande l'accord écrit de l'auteur** : le vendre,
+  lui ou une version modifiée, en faire un service payant, l'utiliser dans
+  une entreprise ou l'intégrer à un produit. Demandez sur
+  [Discord](https://discord.gg/6aDKTM6pXY) ou dans une
+  [issue](https://github.com/Guiyomee/RustNVR/issues).
+
+Les versions jusqu'à la 2026.11.09 ont été publiées sous MIT ou Apache 2.0
+([LICENSE-MIT](licenses/LICENSE-MIT), [LICENSE-APACHE](licenses/LICENSE-APACHE)) et le restent ;
+les contributions reçues sous ces licences sont incluses selon leurs termes.
+Le nom « RustNVR » et son logo ne sont couverts par aucune de ces licences.
 
 Le programme compilé contient libopus (Xiph.Org et autres, licence BSD à
-3 clauses : [LICENSE-libopus](LICENSE-libopus)), jointe aux archives de
-release.
+3 clauses : [LICENSE-libopus](LICENSE-libopus)) ; les archives de release
+contiennent aussi ONNX Runtime (Microsoft, licence MIT), TensorFlow Lite
+(Apache-2.0) et libedgetpu (Apache-2.0) avec leurs mentions.
 
-Sauf mention contraire, toute contribution proposée pour être incluse dans
-RustNVR est placée sous ces deux licences, sans condition supplémentaire.
+En proposant une contribution, vous acceptez qu'elle soit distribuée sous la
+licence PolyForm Noncommercial 1.0.0 et que l'auteur puisse aussi la
+proposer sous d'autres conditions (une licence commerciale, par exemple).

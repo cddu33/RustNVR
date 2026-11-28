@@ -9,6 +9,7 @@ import { OBJECT_GROUPS, objectLabel } from '../../lib/objects'
 import type { Webhook, WebhookEvent, WebhookKind, WebhookMessage } from '../../types/api'
 import { Button } from '../ui/Button'
 import { ErrorState, LoadingState } from '../ui/States'
+import { ScheduleEditor } from '../ui/ScheduleEditor'
 import { Switch } from '../ui/Switch'
 import { t } from '../../lib/i18n'
 
@@ -20,8 +21,9 @@ const EVENTS: { key: Webhook['events'][number]; label: string; help: string }[] 
   { key: 'end', label: t('Fin de l’événement', 'End of the event'), help: t('durée et objets, sans image', 'length and objects, no picture') },
   { key: 'crossing', label: t('Passage de ligne', 'Line crossing'), help: t('ligne de passage franchie (avec l’objet vu sur la ligne)', 'crossing line crossed (with the object seen at the line)') },
   { key: 'storage', label: t('Stockage dégradé', 'Storage degraded'), help: t('partage non monté, en lecture seule ou qui ne répond plus ; puis rétabli', 'share not mounted, read-only or not answering; then back') },
-  { key: 'camera', label: t('Caméra hors ligne / rétablie', 'Camera offline / back'), help: t('plus d’image depuis 1 min, puis de nouveau en ligne', 'no picture for 1 min, then online again') },
+  { key: 'camera', label: t('Caméra hors ligne / rétablie', 'Camera offline / back'), help: t('plus d’image depuis 1 min, image figée depuis 5 min ou masquée depuis 1 min ; puis rétablie', 'no picture for 1 min, picture frozen for 5 min or covered for 1 min; then back') },
   { key: 'recording', label: t('Erreur d’enregistrement', 'Recording error'), help: t('écriture impossible (disque plein, erreur du disque…) ; puis rétabli au segment suivant', 'cannot write (disk full, disk error…); then back at the next segment') },
+  { key: 'ai', label: t('IA en panne / rétablie', 'AI failing / back'), help: t('la reconnaissance d’objets a échoué 3 fois de suite ; puis de nouveau en marche', 'object recognition failed 3 times in a row; then working again') },
 ]
 
 /** Objects offered as filters: the usual ones (people, vehicles, animals). */
@@ -53,12 +55,13 @@ const COOLDOWN_MAX = 1440
 /** Default title and text of each kind of call (shown as examples), and its variables. */
 const MESSAGE_HELP: Record<WebhookEvent, { title: string; text: string; vars: string[] }> = {
   motion: { title: 'Mouvement · {camera}', text: 'Zones : {zones}', vars: ['camera', 'objet', 'zones', 'heure', 'date'] },
-  objects: { title: '{objet} · {camera}', text: '{objets}\nZones : {zones}', vars: ['camera', 'objet', 'objets', 'zones', 'heure', 'date'] },
-  end: { title: 'Fin de l’événement · {camera}', text: '{objets}\nDurée : {duree}', vars: ['camera', 'objet', 'objets', 'zones', 'duree', 'heure', 'date'] },
+  objects: { title: '{objet} · {camera}', text: '{objets}\nZones : {zones}', vars: ['camera', 'objet', 'objets', 'plaque', 'zones', 'heure', 'date'] },
+  end: { title: 'Fin de l’événement · {camera}', text: '{objets}\nDurée : {duree}', vars: ['camera', 'objet', 'objets', 'plaque', 'zones', 'duree', 'heure', 'date'] },
   crossing: { title: '{objet} · {ligne} · {camera}', text: 'Ligne « {ligne} » franchie {sens}.\nAujourd’hui : {compte}', vars: ['camera', 'ligne', 'sens', 'compte', 'objet', 'heure', 'date'] },
   storage: { title: 'Stockage {etat} · {stockage}', text: '{erreur}', vars: ['stockage', 'etat', 'erreur', 'heure', 'date'] },
   camera: { title: 'Caméra {etat} · {camera}', text: 'Sans image depuis {duree}. {erreur}', vars: ['camera', 'etat', 'erreur', 'duree', 'heure', 'date'] },
   recording: { title: 'Enregistrement {etat} · {camera}', text: '{erreur}', vars: ['camera', 'etat', 'erreur', 'echecs', 'duree', 'heure', 'date'] },
+  ai: { title: 'IA {etat}', text: '{erreur}', vars: ['etat', 'erreur', 'echecs', 'duree', 'heure', 'date'] },
 }
 
 const PRIORITIES: { value: string; label: string }[] = [
@@ -285,6 +288,24 @@ function HookEditor({ hook, onChange, onRemove, disabled }: { hook: Webhook; onC
               <span className="block text-xs text-muted">{kind === 'json' ? t('JPEG en base64 dans le JSON', 'JPEG in base64 inside the JSON') : t('JPEG joint au message', 'JPEG attached to the message')}</span>
             </span>
           </label>
+          <label className="flex items-start gap-2">
+            <input type="checkbox" className="mt-0.5 size-4 accent-accent" disabled={disabled} checked={hook.journeys ?? false} onChange={(e) => set('journeys', e.target.checked)} />
+            <span>
+              {t('Regrouper les trajets', 'Group the journeys')}
+              <span className="block text-xs text-muted">
+                {t('Trajets entre caméras (Paramètres → Trajets) : la première caméra prévient comme d’habitude, les suivantes se taisent, et un seul message résume le trajet à la fin (avec sa vidéo si « courte vidéo » est cochée). Demande les objets reconnus.', 'Journeys between cameras (Settings → Journeys): the first camera alerts as usual, the next ones stay silent, and one message sums the journey up at its end (with its video when « short video » is ticked). Needs recognized objects.')}
+              </span>
+            </span>
+          </label>
+          {kind !== 'json' && (
+            <label className="flex items-start gap-2">
+              <input type="checkbox" className="mt-0.5 size-4 accent-accent" disabled={disabled} checked={hook.clip ?? false} onChange={(e) => set('clip', e.target.checked)} />
+              <span>
+                {t('Envoyer aussi une courte vidéo', 'Also send a short video')}
+                <span className="block text-xs text-muted">{t('7 à 15 s à partir de 2 s avant l’événement, en second message, environ une minute après (le temps que l’enregistrement soit fini)', '7 to 15 s from 2 s before the event, as a second message, about a minute later (once the recording is finished)')}</span>
+              </span>
+            </label>
+          )}
         </div>
       </div>
       <label className="flex flex-wrap items-center gap-2 text-sm">
@@ -306,6 +327,16 @@ function HookEditor({ hook, onChange, onRemove, disabled }: { hook: Webhook; onC
           )}
         </span>
       </label>
+      <div className="space-y-1">
+        <p className="text-sm">{t('Programmation', 'Schedule')}</p>
+        <p className="text-xs text-muted">
+          {t(
+            'Jours et heures où les détections sont envoyées (mouvement, objets, passages), selon l’heure de début de l’événement. Les pannes (stockage, caméra, enregistrement) passent toujours.',
+            'Days and hours when detections are sent (motion, objects, crossings), by the start time of the event. Failures (storage, camera, recording) always go through.',
+          )}
+        </p>
+        <ScheduleEditor value={hook.schedule ?? []} onChange={(schedule) => set('schedule', schedule)} disabled={disabled} what={t('les détections sont envoyées', 'detections are sent')} />
+      </div>
       {kind !== 'json' && <MessagesEditor hook={hook} kind={kind} onChange={onChange} disabled={disabled} />}
       <div className="space-y-1">
         <span className="text-xs text-muted">{t('Caméras (aucune cochée : toutes)', 'Cameras (none ticked: all)')}</span>
@@ -383,6 +414,9 @@ export function WebhooksSettings() {
             // RustNVR's JSON is never changed: no message for it.
             messages: kind === 'json' ? {} : cleanMessages(h),
             cooldown_minutes: h.cooldown_minutes ?? 0,
+            schedule: h.schedule ?? [],
+            clip: kind !== 'json' && (h.clip ?? false),
+            journeys: h.journeys ?? false,
           }
         }),
       )

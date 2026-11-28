@@ -47,11 +47,13 @@ mod tests {
         let settings = AiConfig {
             provider: Some(AiProviderConfig::Onnx {
                 model: model.clone(),
+                accelerator: rustnvr_core::config::Accelerator::Openvino,
             }),
             min_score: 0.45,
             labels: vec!["person".into(), "car".into()],
             night: Some(rustnvr_core::config::AiNight {
                 min_score: 0.8,
+                when: rustnvr_core::config::AiNightWhen::NightVision,
                 from: "21:30".into(),
                 to: "06:15".into(),
             }),

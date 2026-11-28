@@ -1,4 +1,4 @@
-import { Download, Gpu, PlugZap, ScanSearch, Save } from 'lucide-react'
+import { Cpu, Download, Gpu, PlugZap, Plus, ScanSearch, Save, Trash2 } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import { describeError } from '../../api/client'
 import { downloadAiModel, getAi, probeAi, setAi, testAi } from '../../api/endpoints'
@@ -8,7 +8,7 @@ import { useAsync } from '../../hooks/useAsync'
 import { formatBytes, formatPercent } from '../../lib/format'
 import { gpuStatusHelp, gpuStatusLabel } from '../../lib/gpu'
 import { OBJECT_GROUPS, OTHER_OBJECTS, objectLabel } from '../../lib/objects'
-import type { AiModel, AiSettings as Settings, AiTestResult, AiView } from '../../types/api'
+import type { AiModel, AiSettings as Settings, AiTestResult, AiView, Coral, KnownPlate } from '../../types/api'
 import { Button } from '../ui/Button'
 import { Badge } from '../ui/Card'
 import { ErrorState, LoadingState } from '../ui/States'
@@ -17,22 +17,36 @@ import { AiReplay } from './AiReplay'
 
 const inputCls = 'mt-1 h-9 w-full rounded-md border border-line bg-bg-2 px-3 text-sm text-fg outline-none focus:border-accent disabled:opacity-60'
 
-type Kind = 'none' | 'onnx' | 'http'
+type Kind = 'none' | 'onnx' | 'edgetpu' | 'http'
+type Accelerator = 'auto' | 'cpu' | 'cuda' | 'openvino'
 
 interface Form {
   kind: Kind
   model: string
+  /** Where the built-in recognition computes. */
+  accelerator: Accelerator
+  /** Model and device of the Coral (kept apart from the ONNX model). */
+  coralModel: string
+  coralDevice: string
   url: string
   apiKeyEnv: string
   minScore: number
   labels: string[]
   maxPictures: string
   interval: string
+  /** Seconds between the pictures of a long event; 0: off. */
+  watch: number
   timeout: string
   keepPictures: boolean
+  /** Read the plates of the vehicles recognized. */
+  plates: boolean
+  /** Plates known by their owner. */
+  knownPlates: KnownPlate[]
   /** A higher confidence at night. */
   night: boolean
   nightScore: number
+  /** The night follows the camera's measured night vision (else the hours). */
+  nightVision: boolean
   nightFrom: string
   nightTo: string
 }
@@ -40,18 +54,25 @@ interface Form {
 function toForm(s: Settings): Form {
   const p = s.provider
   return {
-    kind: !p ? 'none' : p.type === 'onnx' ? 'onnx' : 'http',
+    kind: !p ? 'none' : p.type === 'onnx' ? 'onnx' : p.type === 'edgetpu' ? 'edgetpu' : 'http',
     model: p?.type === 'onnx' ? p.model : '',
+    accelerator: p?.type === 'onnx' ? (p.accelerator ?? 'auto') : 'auto',
+    coralModel: p?.type === 'edgetpu' ? p.model : '',
+    coralDevice: p?.type === 'edgetpu' ? (p.device ?? '') : '',
     url: p?.type === 'deepstack_http' ? p.url : '',
     apiKeyEnv: p?.type === 'deepstack_http' ? (p.api_key_env ?? '') : '',
     minScore: s.min_score,
     labels: s.labels,
     maxPictures: String(s.max_pictures),
     interval: String(s.interval_seconds),
+    watch: s.watch_seconds ?? 0,
     timeout: String(s.timeout_seconds),
     keepPictures: s.keep_pictures ?? false,
+    plates: s.plates ?? false,
+    knownPlates: s.known_plates ?? [],
     night: Boolean(s.night),
     nightScore: s.night?.min_score ?? Math.min(0.95, s.min_score + 0.2),
+    nightVision: s.night?.when === 'night_vision',
     nightFrom: s.night?.from ?? '20:00',
     nightTo: s.night?.to ?? '07:00',
   }
@@ -63,11 +84,15 @@ function toSettings(f: Form): Settings {
     labels: f.labels,
     max_pictures: Number(f.maxPictures),
     interval_seconds: Number(f.interval),
+    watch_seconds: f.watch,
     timeout_seconds: Number(f.timeout),
     keep_pictures: f.keepPictures,
-    night: f.night ? { min_score: f.nightScore, from: f.nightFrom, to: f.nightTo } : null,
+    plates: f.plates,
+    known_plates: f.knownPlates.map((k) => ({ plate: k.plate.trim(), name: k.name.trim() })),
+    night: f.night ? { min_score: f.nightScore, when: f.nightVision ? ('night_vision' as const) : ('hours' as const), from: f.nightFrom, to: f.nightTo } : null,
   }
-  if (f.kind === 'onnx') return { ...base, provider: { type: 'onnx', model: f.model.trim() } }
+  if (f.kind === 'onnx') return { ...base, provider: { type: 'onnx', model: f.model.trim(), ...(f.accelerator !== 'auto' ? { accelerator: f.accelerator } : {}) } }
+  if (f.kind === 'edgetpu') return { ...base, provider: { type: 'edgetpu', model: f.coralModel.trim(), ...(f.coralDevice ? { device: f.coralDevice } : {}) } }
   if (f.kind === 'http') return { ...base, provider: { type: 'deepstack_http', url: f.url.trim(), ...(f.apiKeyEnv.trim() ? { api_key_env: f.apiKeyEnv.trim() } : {}) } }
   return base
 }
@@ -78,9 +103,16 @@ function downloadedModel(models: AiModel[]): string {
   return [...models].reverse().find((m) => m.downloaded)?.path ?? ''
 }
 
+const plateKey = (p: string) => p.toUpperCase().replace(/[^A-Z0-9]/g, '')
+
 function problems(f: Form): string | null {
   const int = (v: string, min: number, max: number) => Number.isInteger(Number(v)) && Number(v) >= min && Number(v) <= max
+  const keys = f.knownPlates.map((k) => plateKey(k.plate))
+  if (keys.some((k) => k.length < 2 || k.length > 16)) return t('Plaque connue : 2 à 16 lettres ou chiffres.', 'Known plate: 2 to 16 letters or digits.')
+  if (new Set(keys).size !== keys.length) return t('Plaque connue en double.', 'Known plate listed twice.')
+  if (f.knownPlates.some((k) => !k.name.trim() || k.name.trim().length > 64)) return t('Chaque plaque connue a besoin d’un nom (64 caractères au plus).', 'Each known plate needs a name (64 characters at most).')
   if (f.kind === 'onnx' && !f.model.trim()) return t('Indiquez le fichier du modèle.', 'Enter the model file.')
+  if (f.kind === 'edgetpu' && !f.coralModel.trim()) return t('Indiquez le fichier du modèle du Coral.', 'Enter the model file of the Coral.')
   if (f.kind === 'http' && !/^https?:\/\/.+/.test(f.url.trim())) return t('Adresse du serveur : http://… ou https://…', 'Server address: http://… or https://…')
   if (!int(f.maxPictures, 1, 20)) return t('Images par événement : entre 1 et 20.', 'Pictures per event: between 1 and 20.')
   if (!int(f.interval, 1, 60)) return t('Intervalle : entre 1 et 60 s.', 'Interval: between 1 and 60 s.')
@@ -132,7 +164,7 @@ function GpuPanel({ kind, active, device, onUseServer, disabled }: { kind: Kind;
   const usable = gpus.some((g) => g.status === 'usable')
   // `device` is that of the provider running, not of the one chosen in the form.
   const serverRunning = active === 'deepstack_http'
-  const onGpu = serverRunning && device != null && /gpu|cuda|directml|openvino|rocm/i.test(device)
+  const onGpu = (serverRunning || active === 'onnx') && device != null && /gpu|cuda|directml|openvino|rocm/i.test(device) && !/indisponible|impossible/i.test(device)
   return (
     <div className="max-w-2xl space-y-3 rounded-md border border-line p-4 text-sm">
       <div className="flex flex-wrap items-center gap-2">
@@ -165,7 +197,7 @@ function GpuPanel({ kind, active, device, onUseServer, disabled }: { kind: Kind;
         </ul>
       )}
       <p className="text-xs text-muted">
-        {t('La reconnaissance intégrée calcule toujours sur le processeur (un cœur par image). Pour l’IA sur GPU, faites tourner CodeProject.AI avec accès à la carte (image « cuda » pour NVIDIA), puis choisissez-le comme fournisseur : RustNVR indique ensuite où chaque analyse a été faite.', 'The built-in recognition always computes on the processor (one core per picture). For AI on a GPU, run CodeProject.AI with access to the card (« cuda » image for NVIDIA), then choose it as provider: RustNVR then shows where each analysis ran.')}
+        {t('La reconnaissance intégrée peut calculer sur une carte NVIDIA (CUDA) ou une puce graphique Intel (OpenVINO), avec la version d’ONNX Runtime qui va avec (install.sh --gpu, ou image Docker « -cuda » / « -openvino ») : réglage « Calcul » de l’IA intégrée. Sinon, elle calcule sur le processeur.', 'The built-in recognition can compute on an NVIDIA card (CUDA) or an Intel graphics chip (OpenVINO), with the matching build of ONNX Runtime (install.sh --gpu, or the « -cuda » / « -openvino » Docker image): « Computing » setting of the built-in AI. Otherwise it computes on the processor.')}
       </p>
       {kind === 'http' && serverRunning && device && (
         <p className="text-xs">
@@ -182,7 +214,7 @@ function GpuPanel({ kind, active, device, onUseServer, disabled }: { kind: Kind;
       )}
       {kind !== 'http' && (
         <Button size="sm" icon={<Gpu className="size-3.5" />} disabledReason={disabled ? t('Lecture seule', 'Read only') : null} onClick={onUseServer}>
-          {t('Passer l’IA par le GPU (CodeProject.AI)', 'Run the AI on the GPU (CodeProject.AI)')}
+          {t('Passer par CodeProject.AI (non maintenu)', 'Use CodeProject.AI (unmaintained)')}
         </Button>
       )}
       {kind !== 'http' && !usable && gpus.length > 0 && (
@@ -193,7 +225,7 @@ function GpuPanel({ kind, active, device, onUseServer, disabled }: { kind: Kind;
 }
 
 function Status({ v }: { v: AiView }) {
-  if (v.active) return <Badge tone="ok">{t('Active (', 'Active (')}{v.active === 'onnx' ? t('intégrée', 'built-in') : 'CodeProject.AI'})</Badge>
+  if (v.active) return <Badge tone="ok">{t('Active (', 'Active (')}{v.active === 'onnx' ? t('intégrée', 'built-in') : v.active === 'edgetpu' ? 'Coral' : 'CodeProject.AI'})</Badge>
   if (v.error) return <Badge tone="err">{t('Erreur', 'Error')}</Badge>
   return <Badge>{t('Désactivée', 'Off')}</Badge>
 }
@@ -223,6 +255,56 @@ function ObjectChoice({ value, onChange, disabled }: { value: string[]; onChange
       <p className="text-xs text-muted">
         {value.length === 0 ? t('Aucun objet coché : tous les objets reconnus sont gardés.', 'No object ticked: every recognized object is kept.') : t(`${value.length} objet(s) gardé(s). Chaque caméra peut en garder une partie (onglet Détection).`, `${value.length} object(s) kept. Each camera can keep some of them (Detection tab).`)}
       </p>
+    </div>
+  )
+}
+
+/** What the server knows of the Coral: runtime, devices plugged in. */
+function CoralPanel({ v, device, disabled, onDevice }: { v: AiView; device: string; disabled: boolean; onDevice: (d: string) => void }) {
+  const corals = v.corals ?? []
+  const label = (c: Coral) => (c.bus === 'usb' ? 'Coral USB' : 'Coral PCIe')
+  return (
+    <div className="max-w-2xl space-y-3 rounded-md border border-line p-4 text-sm">
+      <div className="flex flex-wrap items-center gap-2">
+        <Cpu className="size-4 text-muted" aria-hidden />
+        <span className="font-medium">{t('Google Coral (Edge TPU)', 'Google Coral (Edge TPU)')}</span>
+        {v.edgetpu_runtime ? <Badge tone="ok">{t('Bibliothèques présentes', 'Libraries found')}</Badge> : <Badge tone="warn">{t('Bibliothèques absentes', 'Libraries missing')}</Badge>}
+      </div>
+      {v.edgetpu_runtime ? (
+        <p className="break-all font-mono text-xs text-muted">{v.edgetpu_runtime}</p>
+      ) : (
+        <p className="text-xs text-warn">
+          {v.edgetpu_runtime_error}
+          {t(' — TensorFlow Lite et libedgetpu sont livrés avec l’archive Debian / Proxmox et l’image Docker ; installé autrement : voir docs/AI.md, « Google Coral ».', ' — TensorFlow Lite and libedgetpu ship with the Debian / Proxmox archive and the Docker image; installed another way: see docs/AI.md, « Google Coral ».')}
+        </p>
+      )}
+      {corals.length === 0 ? (
+        <p className="text-xs text-muted">{t('Aucun Coral visible : branché ? Dans un conteneur ou un LXC, /dev/bus/usb (USB) ou /dev/apex_0 (PCIe) doivent y être transmis.', 'No Coral visible: plugged in? In a container or LXC, /dev/bus/usb (USB) or /dev/apex_0 (PCIe) must be passed through.')}</p>
+      ) : (
+        <ul className="divide-y divide-line">
+          {corals.map((c) => (
+            <li key={c.path} className="flex flex-wrap items-center gap-2 py-2 first:pt-0 last:pb-0">
+              <span className="font-medium">{label(c)}</span>
+              <Badge tone={c.accessible ? 'ok' : 'warn'}>{c.accessible ? t('utilisable', 'usable') : t('accès refusé', 'access denied')}</Badge>
+              <span className="font-mono text-xs text-muted">{c.path}</span>
+              {c.bus === 'usb' && !c.initialized && <span className="text-xs text-muted">{t('pas encore démarré : il changera d’identifiant USB (18d1:9302) à la première analyse, à transmettre aussi au conteneur ou LXC', 'not started yet: it will change USB id (18d1:9302) at the first analysis, to pass to the container or LXC too')}</span>}
+              {!c.accessible && <span className="text-xs text-warn">{t('RustNVR ne peut pas l’ouvrir : droits (groupe plugdev, règle udev du paquet libedgetpu) ou périphérique non transmis.', 'RustNVR cannot open it: permissions (plugdev group, udev rule of the libedgetpu package) or device not passed through.')}</span>}
+            </li>
+          ))}
+        </ul>
+      )}
+      <label className="block max-w-xs">
+        {t('Coral à utiliser', 'Coral to use')}
+        <select className={inputCls} value={device} disabled={disabled} onChange={(e) => onDevice(e.target.value)}>
+          <option value="">{t('Le premier trouvé', 'The first found')}</option>
+          <option value="usb">{t('USB', 'USB')}</option>
+          <option value="usb:1">{t('USB, le deuxième', 'USB, the second one')}</option>
+          <option value="pci">{t('PCIe / M.2', 'PCIe / M.2')}</option>
+          <option value="cpu">{t('Aucun : processeur (essai, modèle sans _edgetpu)', 'None: processor (test, model without _edgetpu)')}</option>
+          {!['', 'usb', 'usb:1', 'pci', 'cpu'].includes(device) && <option value={device}>{device}</option>}
+        </select>
+      </label>
+      <p className="text-xs text-muted">{t('Un Coral ne peut servir qu’à un seul programme à la fois : arrêtez Frigate ou CodeProject.AI s’ils l’utilisent.', 'A Coral can serve one program at a time only: stop Frigate or CodeProject.AI if they use it.')}</p>
     </div>
   )
 }
@@ -292,6 +374,87 @@ function ModelPicker({ models, current, disabled, onDownloaded, onUse }: { model
       {done && <p className="text-xs text-ok">{done}</p>}
       {error && <p className="text-xs text-err">{error}</p>}
       <p className="text-xs text-muted">{t('Téléchargé par le serveur depuis la publication officielle du modèle (Internet nécessaire), puis vérifié par son empreinte SHA-256 avant d’être utilisé. Temps mesurés sur un cœur de processeur de bureau ; l’analyse n’a lieu que sur les images des mouvements détectés.', 'Downloaded by the server from the official release of the model (Internet needed), then checked by its SHA-256 fingerprint before use. Times measured on one core of a desktop processor; analysis only runs on the pictures of detected motion.')}</p>
+    </div>
+  )
+}
+
+/** Plate reading: the switch and the two plate models to download. */
+function KnownPlates({ value, disabled, onChange }: { value: KnownPlate[]; disabled: boolean; onChange: (v: KnownPlate[]) => void }) {
+  const set = (i: number, k: Partial<KnownPlate>) => onChange(value.map((p, j) => (j === i ? { ...p, ...k } : p)))
+  return (
+    <div className="space-y-2">
+      <p className="font-medium">{t('Plaques connues', 'Known plates')}</p>
+      <p className="text-xs text-muted">{t('Une plaque lue qui en fait partie s’affiche avec son nom (« AB-123-CD (Paul) »), dans l’événement, MQTT et les notifications.', 'A plate read that is one of them shows with its name (« AB-123-CD (Paul) »), in the event, MQTT and the notifications.')}</p>
+      {value.map((k, i) => (
+        <div key={i} className="flex flex-wrap items-center gap-2">
+          <input aria-label={t('Plaque', 'Plate')} className="h-9 w-36 rounded-md border border-line bg-bg-2 px-2 font-mono text-sm uppercase" placeholder="AB-123-CD" maxLength={20} value={k.plate} disabled={disabled} onChange={(e) => set(i, { plate: e.target.value })} />
+          <input aria-label={t('Nom', 'Name')} className="h-9 min-w-0 flex-1 rounded-md border border-line bg-bg-2 px-2 text-sm" placeholder={t('Voiture de Paul', 'Paul’s car')} maxLength={64} value={k.name} disabled={disabled} onChange={(e) => set(i, { name: e.target.value })} />
+          <Button size="sm" variant="ghost" icon={<Trash2 className="size-4" />} disabledReason={disabled ? t('Lecture seule', 'Read only') : null} onClick={() => onChange(value.filter((_, j) => j !== i))}>
+            {t('Retirer', 'Remove')}
+          </Button>
+        </div>
+      ))}
+      <Button size="sm" icon={<Plus className="size-4" />} disabledReason={disabled ? t('Lecture seule', 'Read only') : value.length >= 500 ? t('500 plaques au plus.', '500 plates at most.') : null} onClick={() => onChange([...value, { plate: '', name: '' }])}>
+        {t('Ajouter une plaque', 'Add a plate')}
+      </Button>
+    </div>
+  )
+}
+
+function PlateReading({ on, models, disabled, onChange, onDownloaded, known, onKnown }: { on: boolean; models: AiModel[]; disabled: boolean; onChange: (on: boolean) => void; onDownloaded: (m: AiModel) => void; known: KnownPlate[]; onKnown: (v: KnownPlate[]) => void }) {
+  const [busy, setBusy] = useState<string | null>(null)
+  const [error, setError] = useState<string | null>(null)
+  const missing = models.filter((m) => !m.downloaded)
+  const download = async (m: AiModel) => {
+    setBusy(m.id)
+    setError(null)
+    try {
+      onDownloaded(await downloadAiModel(m.id))
+    } catch (e) {
+      setError(describeError(e))
+    } finally {
+      setBusy(null)
+    }
+  }
+  return (
+    <div className="max-w-xl space-y-2 text-sm">
+      <label className="flex items-start gap-2">
+        <input type="checkbox" className="mt-0.5 size-4 accent-accent" checked={on} disabled={disabled} onChange={(e) => onChange(e.target.checked)} />
+        <span>
+          {t('Lire les plaques d’immatriculation', 'Read license plates')}
+          <span className="block text-xs text-muted">
+            {t(
+              'Quand une voiture, un camion, un bus ou une moto est reconnu, RustNVR prend une image du flux principal et lit la plaque (deux petits modèles intégrés, quel que soit le fournisseur ci-dessus). La plaque s’affiche dans l’événement et se cherche dans Événements. Il faut une plaque d’au moins 60 pixels de large dans l’image : une caméra qui filme l’entrée de près. Une plaque n’est gardée que si chaque caractère est lu avec une grande confiance ; mieux vaut rien qu’une plaque fausse.',
+              'When a car, truck, bus or motorcycle is recognized, RustNVR takes a picture of the main stream and reads the plate (two small built-in models, whatever the provider above). The plate shows in the event and can be searched in Events. The plate must be at least 60 pixels wide in the picture: a camera filming the entrance up close. A plate is kept only when every character is read with high confidence; better nothing than a wrong plate.',
+            )}
+          </span>
+        </span>
+      </label>
+      {on && (
+        <div className="ml-6 space-y-2">
+          {models.map((m) => (
+            <div key={m.id} className="rounded-md border border-line p-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-medium">
+                  {m.name} <span className="text-xs font-normal text-muted">— {formatBytes(m.bytes)}</span>
+                </span>
+                {m.downloaded ? (
+                  <Badge tone="ok">{t('Téléchargé', 'Downloaded')}</Badge>
+                ) : (
+                  <Button size="sm" icon={<Download className="size-3.5" />} disabledReason={disabled ? t('Lecture seule', 'Read only') : busy ? t('Téléchargement en cours…', 'Downloading…') : null} onClick={() => void download(m)}>
+                    {busy === m.id ? t('Téléchargement…', 'Downloading…') : t('Télécharger', 'Download')}
+                  </Button>
+                )}
+              </div>
+              <p className="text-xs text-muted">{m.hint}</p>
+              <p className="text-xs text-muted">{t('Licence ', 'Licence ')}{m.license}</p>
+            </div>
+          ))}
+          {missing.length > 0 && <p className="text-xs text-warn">{t('Téléchargez les deux modèles : sans eux, aucune plaque n’est lue.', 'Download both models: without them, no plate is read.')}</p>}
+          {error && <p className="text-xs text-err">{error}</p>}
+          <KnownPlates value={known} disabled={disabled} onChange={onKnown} />
+        </div>
+      )}
     </div>
   )
 }
@@ -420,6 +583,13 @@ export function AiSettings() {
         {t('État : ', 'State: ')}<Status v={v} />
         {v.active && v.device && <span className="text-xs text-muted">{t('Calcul : ', 'Computing: ')}<span className="font-medium text-fg">{v.device}</span></span>}
         {v.error && <span className="text-xs text-err">{v.error}</span>}
+        {v.active && (v.failures ?? 0) > 0 && (
+          <span className="text-xs text-err">
+            {t(`${v.failures} analyse(s) en échec de suite`, `${v.failures} analysis(es) failed in a row`)}
+            {v.failure ? ` : ${v.failure}` : ''}
+            {(v.failures ?? 0) >= 3 && t(' — signalé aux webhooks « IA en panne ».', ' — reported to the « AI failing » webhooks.')}
+          </span>
+        )}
         {!v.detection_ready && <span className="text-xs text-warn">{t('La reconnaissance nécessite la détection de mouvement (FFmpeg et base de données).', 'Recognition needs motion detection (FFmpeg and database).')}</span>}
       </div>
 
@@ -436,13 +606,29 @@ export function AiSettings() {
             <span className="block text-xs text-muted">{v.onnx_available ? t('Modèle YOLOX exécuté par RustNVR, sans autre programme (≈ 40 à 400 ms par image selon le modèle).', 'YOLOX model run by RustNVR, no other program (≈ 40 to 400 ms per picture depending on the model).') : t('Absente de cette version de RustNVR (compilée sans la fonction « onnx »).', 'Missing from this build of RustNVR (compiled without the « onnx » feature).')}</span>
           </span>
         </label>
+        {v.edgetpu_available !== undefined && (
+          <label className={`flex items-start gap-2 ${v.edgetpu_available ? '' : 'opacity-50'}`}>
+            <input
+              type="radio"
+              name="ai-kind"
+              className="mt-1 accent-accent"
+              disabled={!v.edgetpu_available}
+              checked={form.kind === 'edgetpu'}
+              onChange={() => setForm({ ...form, kind: 'edgetpu', coralModel: form.coralModel.trim() || downloadedModel(v.edgetpu_models ?? []) })}
+            />
+            <span>
+              {t('Google Coral (Edge TPU)', 'Google Coral (Edge TPU)')}
+              <span className="block text-xs text-muted">{v.edgetpu_available ? t('Modèle SSD exécuté par le Coral USB ou PCIe branché sur le serveur (≈ 10 ms par image, processeur libre), sans autre programme.', 'SSD model run by the USB or PCIe Coral plugged into the server (≈ 10 ms per picture, processor left free), no other program.') : t('Absente de cette version de RustNVR (compilée sans la fonction « edgetpu »).', 'Missing from this build of RustNVR (compiled without the « edgetpu » feature).')}</span>
+            </span>
+          </label>
+        )}
         <label className="flex items-start gap-2">
           <input type="radio" name="ai-kind" className="mt-1 accent-accent" checked={form.kind === 'http'} onChange={() => set('kind', 'http')} />
           <span>CodeProject.AI / DeepStack<span className="block text-xs text-muted">{t('Serveur de reconnaissance installé à part, interrogé par HTTP.', 'Recognition server installed separately, queried over HTTP.')}</span></span>
         </label>
       </fieldset>
 
-      <GpuPanel kind={form.kind} active={v.active} device={v.device} disabled={disabled} onUseServer={() => setForm({ ...form, kind: 'http', url: form.url || 'http://127.0.0.1:32168' })} />
+      {form.kind !== 'edgetpu' && <GpuPanel kind={form.kind} active={v.active} device={v.device} disabled={disabled} onUseServer={() => setForm({ ...form, kind: 'http', url: form.url || 'http://127.0.0.1:32168' })} />}
 
       {form.kind === 'onnx' && (
         <div className="space-y-3">
@@ -458,6 +644,37 @@ export function AiSettings() {
             <input className={inputCls} value={form.model} disabled={disabled} placeholder={v.models[0]?.path ?? '/var/lib/rustnvr/models/yolox_nano.onnx'} onChange={(e) => set('model', e.target.value)} />
             <span className="mt-1 block text-xs text-muted">
               {t('Rempli par « Télécharger » ci-dessus, ou le chemin d’un autre modèle YOLOX au format ONNX (yolox_tiny…, licence Apache-2.0) : voir docs/AI.md.', 'Filled in by « Download » above, or the path of another YOLOX model in ONNX format (yolox_tiny…, Apache-2.0 licence): see docs/AI.md.')}
+            </span>
+          </label>
+          <label className="block max-w-xl text-sm">
+            {t('Calcul', 'Computing')}
+            <select className={`${inputCls} sm:w-80`} value={form.accelerator} disabled={disabled} onChange={(e) => set('accelerator', e.target.value as Accelerator)}>
+              <option value="auto">{t('Automatique : carte graphique si possible', 'Automatic: graphics card when possible')}</option>
+              <option value="cpu">{t('Processeur', 'Processor')}</option>
+              <option value="cuda">{t('Carte NVIDIA (CUDA)', 'NVIDIA card (CUDA)')}</option>
+              <option value="openvino">{t('Puce graphique Intel (OpenVINO)', 'Intel graphics chip (OpenVINO)')}</option>
+            </select>
+            <span className="mt-1 block text-xs text-muted">
+              {t('La carte graphique demande la version d’ONNX Runtime qui va avec : install.sh --gpu openvino ou --gpu cuda, ou l’image Docker « -openvino » / « -cuda » (docs/AI.md). Sans elle, ou si la carte ne répond pas, le calcul se fait sur le processeur ; « Calcul » en haut dit où.', 'The graphics card needs the matching build of ONNX Runtime: install.sh --gpu openvino or --gpu cuda, or the « -openvino » / « -cuda » Docker image (docs/AI.md). Without it, or if the card does not answer, computing happens on the processor; « Computing » at the top says where.')}
+            </span>
+          </label>
+        </div>
+      )}
+      {form.kind === 'edgetpu' && (
+        <div className="space-y-3">
+          <CoralPanel v={v} device={form.coralDevice} disabled={disabled} onDevice={(d) => set('coralDevice', d)} />
+          <ModelPicker
+            models={v.edgetpu_models ?? []}
+            current={form.coralModel.trim()}
+            disabled={disabled}
+            onDownloaded={(m) => setSaved({ ...v, edgetpu_models: (v.edgetpu_models ?? []).map((x) => (x.id === m.id ? m : x)) })}
+            onUse={(path) => set('coralModel', path)}
+          />
+          <label className="block max-w-xl text-sm">
+            {t('Fichier du modèle (sur le serveur)', 'Model file (on the server)')}
+            <input className={inputCls} value={form.coralModel} disabled={disabled} placeholder={v.edgetpu_models?.[0]?.path ?? '/var/lib/rustnvr/models/ssdlite_mobiledet_coco_qat_postprocess_edgetpu.tflite'} onChange={(e) => set('coralModel', e.target.value)} />
+            <span className="mt-1 block text-xs text-muted">
+              {t('Rempli par « Télécharger » ci-dessus, ou le chemin d’un autre modèle SSD compilé pour l’Edge TPU (fichier _edgetpu.tflite, sorties TFLite_Detection_PostProcess) : voir docs/AI.md.', 'Filled in by « Download » above, or the path of another SSD model compiled for the Edge TPU (_edgetpu.tflite file, TFLite_Detection_PostProcess outputs): see docs/AI.md.')}
             </span>
           </label>
         </div>
@@ -489,7 +706,7 @@ export function AiSettings() {
               <input type="checkbox" className="mt-0.5 size-4 accent-accent" checked={form.night} disabled={disabled} onChange={(e) => set('night', e.target.checked)} />
               <span>
                 {t('Plus exigeante la nuit', 'Stricter at night')}
-                <span className="block text-xs text-muted">{t('En infrarouge, insectes, pluie et phares trompent plus souvent l’IA : une confiance plus haute pendant ces heures (heure du serveur).', 'In infrared light, insects, rain and headlights fool the AI more often: a higher confidence during these hours (server time).')}</span>
+                <span className="block text-xs text-muted">{t('En infrarouge, insectes, pluie et phares trompent plus souvent l’IA : une confiance plus haute la nuit.', 'In infrared light, insects, rain and headlights fool the AI more often: a higher confidence at night.')}</span>
               </span>
             </label>
             {form.night && (
@@ -498,6 +715,23 @@ export function AiSettings() {
                   {t('Confiance minimale la nuit : ', 'Minimum confidence at night: ')}<span className="tabular text-fg">{Math.round(form.nightScore * 100)} %</span>
                   <input type="range" min={0.2} max={0.95} step={0.05} className="mt-1 w-full accent-accent" value={form.nightScore} disabled={disabled} onChange={(e) => set('nightScore', Number(e.target.value))} />
                 </label>
+                <fieldset className="space-y-1">
+                  <legend className="sr-only">{t('Quand est-ce la nuit ?', 'When is it night?')}</legend>
+                  <label className="flex items-start gap-2">
+                    <input type="radio" name="ai-night-when" className="mt-0.5 accent-accent" checked={form.nightVision} disabled={disabled} onChange={() => set('nightVision', true)} />
+                    <span>
+                      {t('Quand la caméra passe en vision nocturne', 'When the camera switches to night vision')}
+                      <span className="block text-xs text-muted">{t('Mesuré sur l’image de chaque caméra (noir et blanc). Les heures ci-dessous servent tant que ce n’est pas encore mesuré.', 'Measured on each camera’s picture (black and white). The hours below apply while it is not measured yet.')}</span>
+                    </span>
+                  </label>
+                  <label className="flex items-start gap-2">
+                    <input type="radio" name="ai-night-when" className="mt-0.5 accent-accent" checked={!form.nightVision} disabled={disabled} onChange={() => set('nightVision', false)} />
+                    <span>
+                      {t('Aux heures ci-dessous', 'During the hours below')}
+                      <span className="block text-xs text-muted">{t('Les mêmes pour toutes les caméras (heure du serveur).', 'The same for every camera (server time).')}</span>
+                    </span>
+                  </label>
+                </fieldset>
                 <div className="flex flex-wrap items-center gap-2">
                   {t('De', 'From')}
                   <input type="time" aria-label={t('Début de la nuit', 'Start of the night')} className="h-8 rounded-md border border-line bg-bg-2 px-2" value={form.nightFrom} disabled={disabled} onChange={(e) => set('nightFrom', e.target.value)} />
@@ -521,6 +755,30 @@ export function AiSettings() {
             </span>
           </label>
 
+          {v.onnx_available && v.plate_models && v.plate_models.length > 0 && (
+            <PlateReading
+              on={form.plates}
+              models={v.plate_models}
+              disabled={disabled}
+              onChange={(on) => set('plates', on)}
+              onDownloaded={(m) => setSaved({ ...v, plate_models: (v.plate_models ?? []).map((x) => (x.id === m.id ? m : x)) })}
+              known={form.knownPlates}
+              onKnown={(k) => set('knownPlates', k)}
+            />
+          )}
+
+          <label className="block max-w-xl text-sm">
+            {t('Pendant un mouvement long', 'During a long motion')}
+            <select className={`${inputCls} sm:w-72`} value={form.watch} disabled={disabled} onChange={(e) => set('watch', Number(e.target.value))}>
+              {[...new Set([30, 60, 0, form.watch])].map((s) => (
+                <option key={s} value={s}>
+                  {s === 0 ? t('Ne plus regarder', 'Stop looking') : s === 30 ? t('Une image toutes les 30 s (conseillé)', 'One picture every 30 s (recommended)') : s % 60 === 0 ? t(`Une image toutes les ${s / 60} min`, `One picture every ${s / 60} min`) : t(`Une image toutes les ${s} s`, `One picture every ${s} s`)}
+                </option>
+              ))}
+            </select>
+            <span className="mt-1 block text-xs text-muted">{t('Pluie, vent ou phares peuvent faire durer un mouvement plusieurs minutes : l’IA continue de regarder pour reconnaître quelqu’un qui passe pendant ce temps. Environ 4 % d’un cœur par caméra concernée avec le modèle intégré, seulement tant que le mouvement dure.', 'Rain, wind or headlights can make a motion last for minutes: the AI keeps looking so as to recognize someone passing meanwhile. About 4 % of one core per camera concerned with the built-in model, only while the motion lasts.')}</span>
+          </label>
+
           <details className="text-sm">
             <summary className="cursor-pointer text-muted">{t('Réglages avancés', 'Advanced settings')}</summary>
             <div className="mt-2 grid max-w-xl gap-3 sm:grid-cols-3">
@@ -537,7 +795,7 @@ export function AiSettings() {
                 <input className={inputCls} inputMode="numeric" value={form.timeout} disabled={disabled} onChange={(e) => set('timeout', e.target.value)} />
               </label>
             </div>
-            <p className="mt-1 max-w-xl text-xs text-muted">{t("La vignette est analysée 1 s après le début du mouvement, puis une nouvelle image à chaque intervalle tant que rien n'est reconnu.", "The thumbnail is analysed 1 s after motion starts, then a new picture at each interval as long as nothing is recognized.")}</p>
+            <p className="mt-1 max-w-xl text-xs text-muted">{t("La vignette est analysée 1 s après le début du mouvement, puis une nouvelle image à chaque intervalle tant que rien n'est reconnu, jusqu'au nombre d'images par événement ; ensuite, le réglage « Pendant un mouvement long ».", "The thumbnail is analysed 1 s after motion starts, then a new picture at each interval as long as nothing is recognized, up to the pictures per event; then, the « During a long motion » setting.")}</p>
           </details>
         </>
       )}

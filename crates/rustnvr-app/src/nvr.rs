@@ -2,13 +2,20 @@
 //! web interface; cameras, storage destinations, detection and MQTT settings
 //! can be changed at run time through the API.
 
+mod autobackup;
 mod backups;
+mod clips;
+mod coral;
 mod detection;
 mod index;
+mod journeys;
 mod night;
+mod photo;
+mod plates;
 mod ptz;
 mod replay;
 mod restream;
+mod timelapse;
 mod updates;
 mod usb;
 mod webhooks;
@@ -34,7 +41,7 @@ use rustnvr_recorder::retention::{
 };
 use rustnvr_recorder::{
     Destination, DestinationStore, MotionGate, RecordTrigger, RecorderCore, RecorderHandle,
-    RecorderSettings, recover_tree, spawn_recorder,
+    RecorderSettings, recover_stale_tree, recover_tree, spawn_recorder,
 };
 use rustnvr_remote::{UploadStatus, UploaderHandle};
 use rustnvr_storage::Database;
@@ -273,6 +280,12 @@ impl Engine {
             debug!(camera = %rt.id, "motion detection paused");
             return;
         }
+        // Outside its schedule nothing would count: no decoding at all
+        // (`detection::run_schedules` starts it at the next range).
+        if !detection::scheduled(&settings.schedule) {
+            debug!(camera = %rt.id, "motion detection outside its schedule");
+            return;
+        }
         let Some(sink) = self.motion_sender() else {
             warn!(camera = %rt.id, "motion detection unavailable (database or FFmpeg missing)");
             return;
@@ -496,6 +509,10 @@ impl State {
                         Vec::new()
                     },
                     motion_enabled: self.motion.get(&cam.id).is_some_and(|m| m.enabled),
+                    motion_off_schedule: self
+                        .motion
+                        .get(&cam.id)
+                        .is_some_and(|m| m.enabled && !detection::scheduled(&m.schedule)),
                     record_audio: cam.record.audio,
                     privacy_masks: self
                         .motion
@@ -562,6 +579,8 @@ struct Shared {
     managed_webhooks_file: Option<PathBuf>,
     /// The configuration file (backups).
     config_file: Option<PathBuf>,
+    /// Automatic backups of the configuration.
+    auto_backup: autobackup::AutoBackups,
     mqtt: tokio::sync::Mutex<MqttRuntime>,
     /// General settings in effect (`[recording]`, `[motion]`, live view,
     /// low-space threshold), editable from the interface.
@@ -590,6 +609,8 @@ struct Shared {
     upload_status: std::sync::Mutex<HashMap<String, watch::Receiver<UploadStatus>>>,
     /// ONVIF PTZ sessions of motorised cameras, opened on first use.
     ptz: ptz::Sessions,
+    /// Plate models (`ai.plates`), loaded on first use.
+    plates: plates::Plates,
 }
 
 impl Shared {
@@ -711,6 +732,35 @@ async fn set_record_mode(
     Ok(())
 }
 
+/// File in the data directory holding the last moment RustNVR was running
+/// (milliseconds), written every [`ALIVE_EVERY`]: after an abrupt stop, the
+/// events left open end there rather than at their start.
+const ALIVE_FILE: &str = "alive";
+const ALIVE_EVERY: Duration = Duration::from_secs(15);
+
+/// The last moment RustNVR was known to run, from [`ALIVE_FILE`].
+fn last_alive(data_dir: &Path) -> Option<i64> {
+    std::fs::read_to_string(data_dir.join(ALIVE_FILE))
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+}
+
+/// Writes the time to [`ALIVE_FILE`] every [`ALIVE_EVERY`].
+async fn run_alive(data_dir: PathBuf, cancel: CancellationToken) {
+    let path = data_dir.join(ALIVE_FILE);
+    let mut ticker = tokio::time::interval(ALIVE_EVERY);
+    loop {
+        tokio::select! {
+            _ = cancel.cancelled() => return,
+            _ = ticker.tick() => {
+                let _ = tokio::fs::write(&path, unix_now_ms().to_string()).await;
+            }
+        }
+    }
+}
+
 /// Repairs interrupted segments on every available destination.
 async fn recover_all(storage: &Storage) {
     for (dest, _) in storage.all() {
@@ -757,7 +807,7 @@ impl Nvr {
         // Recording does not depend on the database: without it, only
         // events and motion detection are unavailable.
         let data_dir = config.storage.data_dir();
-        let database = match Database::open(&data_dir).await {
+        let database = match Database::open_after(&data_dir, last_alive(&data_dir)).await {
             Ok(db) => Some(db),
             Err(e) => {
                 warn!(dir = %data_dir.display(), error = %e, "cannot open the database: events and motion detection unavailable");
@@ -841,6 +891,7 @@ impl Nvr {
             webhooks: std::sync::RwLock::new(config.webhooks.clone()),
             managed_webhooks_file: config.managed_webhooks_file.clone(),
             config_file: config.config_file.clone(),
+            auto_backup: autobackup::AutoBackups::load(config.config_file.as_deref()),
             general: std::sync::Mutex::new(detection::GeneralSettings::from_config(config)),
             managed_settings_file: config.managed_settings_file.clone(),
             low_space: std::sync::Mutex::new(Vec::new()),
@@ -853,6 +904,7 @@ impl Nvr {
             uploaders: tokio::sync::Mutex::new(HashMap::new()),
             upload_status: std::sync::Mutex::new(HashMap::new()),
             ptz: ptz::Sessions::default(),
+            plates: plates::Plates::default(),
             mqtt: tokio::sync::Mutex::new(MqttRuntime {
                 managed: config
                     .managed_mqtt_file
@@ -876,6 +928,14 @@ impl Nvr {
             )),
             tokio::spawn(ptz::read_all(shared.clone())),
             tokio::spawn(night::run(shared.clone(), cancel.child_token())),
+            tokio::spawn(detection::run_schedules(
+                shared.clone(),
+                cancel.child_token(),
+            )),
+            tokio::spawn(run_alive(shared.data_dir.clone(), cancel.child_token())),
+            tokio::spawn(timelapse::run(shared.clone(), cancel.child_token())),
+            tokio::spawn(journeys::run(shared.clone(), cancel.child_token())),
+            tokio::spawn(autobackup::run(shared.clone(), cancel.child_token())),
         ];
         if let Some(db) = &database {
             background.push(tokio::spawn(index::run_indexer(
@@ -1856,6 +1916,54 @@ impl NvrControl for Controller {
         Box::pin(async move { updates::check(&self.0).await })
     }
 
+    fn make_timelapse(
+        &self,
+        camera: String,
+        day: String,
+    ) -> BoxFuture<'_, Result<(), ControlError>> {
+        Box::pin(async move {
+            let date: jiff::civil::Date = day
+                .parse()
+                .map_err(|_| ControlError::Invalid(format!("jour invalide : {day:?}")))?;
+            if !self.0.ffmpeg_ok {
+                return Err(ControlError::Invalid(
+                    "FFmpeg n'a pas pu être lancé sur le serveur (voir live.ffmpeg)".to_owned(),
+                ));
+            }
+            let id = {
+                let state = self.0.state.lock().await;
+                state
+                    .configs
+                    .iter()
+                    .find(|c| c.id.as_str() == camera)
+                    .map(|c| c.id.clone())
+            }
+            .ok_or_else(|| ControlError::NotFound(format!("aucune caméra {camera:?}")))?;
+            let shared = self.0.clone();
+            // Listed as waiting at once: the interface shows it from its
+            // next refresh.
+            timelapse::report(
+                &shared,
+                &id,
+                &date.to_string(),
+                Some(rustnvr_api::timelapse::Job::Waiting),
+            );
+            // In the background: a day of recordings takes a while.
+            tokio::spawn(async move {
+                if let Err(e) = timelapse::make(&shared, &id, date).await
+                    && e != timelapse::STOPPED
+                {
+                    warn!(camera = %id, day = %date, error = %e, "time-lapse not made");
+                }
+            });
+            Ok(())
+        })
+    }
+
+    fn stop_timelapse(&self, camera: String, day: String) -> BoxFuture<'_, bool> {
+        Box::pin(async move { timelapse::stop(&camera, &day) })
+    }
+
     fn set_updates(
         &self,
         check: bool,
@@ -1888,8 +1996,9 @@ impl NvrControl for Controller {
         &self,
         camera: String,
         day: String,
+        file: Option<String>,
     ) -> BoxFuture<'_, Result<usize, ControlError>> {
-        Box::pin(async move { replay::delete(&self.0, camera, day).await })
+        Box::pin(async move { replay::delete(&self.0, camera, day, file).await })
     }
 
     fn replay(
@@ -1945,6 +2054,27 @@ impl NvrControl for Controller {
         Box::pin(async move { backups::restore(&self.0, data, passphrase, files, motion).await })
     }
 
+    fn auto_backup(&self) -> BoxFuture<'_, Result<rustnvr_api::AutoBackupView, ControlError>> {
+        Box::pin(async move { Ok(autobackup::view(&self.0).await) })
+    }
+
+    fn set_auto_backup(
+        &self,
+        input: rustnvr_api::AutoBackupInput,
+    ) -> BoxFuture<'_, Result<rustnvr_api::AutoBackupView, ControlError>> {
+        Box::pin(async move { autobackup::set(&self.0, input).await })
+    }
+
+    fn run_auto_backup(&self) -> BoxFuture<'_, Result<rustnvr_api::AutoBackupRun, ControlError>> {
+        Box::pin(async move {
+            let run = autobackup::run_now(&self.0).await;
+            match &run.error {
+                Some(e) => Err(ControlError::Invalid(e.clone())),
+                None => Ok(run),
+            }
+        })
+    }
+
     fn ptz_presets(
         &self,
         camera: String,
@@ -1962,6 +2092,35 @@ impl NvrControl for Controller {
 
     fn reboot_camera(&self, camera: String) -> BoxFuture<'_, Result<String, ControlError>> {
         Box::pin(async move { ptz::reboot(&self.0, &camera).await })
+    }
+
+    fn camera_photo(
+        &self,
+        camera: String,
+        width: Option<u32>,
+    ) -> BoxFuture<'_, Result<Vec<u8>, ControlError>> {
+        Box::pin(async move {
+            let id = {
+                let state = self.0.state.lock().await;
+                state
+                    .configs
+                    .iter()
+                    .find(|c| c.id.as_str() == camera)
+                    .map(|c| c.id.clone())
+            }
+            .ok_or_else(|| ControlError::NotFound(format!("caméra inconnue : {camera}")))?;
+            let settings = detection::camera_settings(&self.0, &id).await;
+            let masks = settings.mask_rects();
+            let width = width.unwrap_or(settings.camera_photo_width);
+            // Looked up again: the button tries the camera as it is now.
+            photo::forget(&id);
+            let started = std::time::Instant::now();
+            let jpeg = photo::take(&self.0, &id, &masks, width)
+                .await
+                .map_err(ControlError::Invalid)?;
+            info!(camera = %id, bytes = jpeg.len(), ms = started.elapsed().as_millis() as u64, "camera photo tried");
+            Ok(jpeg.to_vec())
+        })
     }
 
     fn ptz_command(
@@ -2037,6 +2196,20 @@ async fn start_web(
     if let Some(db) = &shared.database {
         state.set_database(db.clone());
         bootstrap_accounts(db, config_auth.as_ref(), &state).await;
+        match db.camera_order().await {
+            Ok(order) => state.set_camera_order(order),
+            Err(e) => warn!(error = %e, "camera order not read"),
+        }
+        match db.wall_settings().await {
+            Ok(Some(json)) => state.set_wall_json(&json),
+            Ok(None) => {}
+            Err(e) => warn!(error = %e, "video wall settings not read"),
+        }
+        match db.journey_settings().await {
+            Ok(Some(json)) => state.set_journeys_json(&json),
+            Ok(None) => {}
+            Err(e) => warn!(error = %e, "journey settings not read"),
+        }
     }
     state.set_ffmpeg_available(shared.ffmpeg_ok);
     state.set_trusted_proxies(web.proxies().map_err(anyhow::Error::msg)?);
@@ -2169,11 +2342,13 @@ async fn log_events(mut rx: tokio::sync::broadcast::Receiver<NvrEvent>, cancel: 
                 NvrEvent::StreamState { .. }
                 | NvrEvent::CamerasChanged
                 | NvrEvent::Detection(_)
+                | NvrEvent::Journey(_)
                 | NvrEvent::Snapshot { .. }
                 | NvrEvent::ObjectSnapshot { .. }
                 | NvrEvent::Crossing { .. }
                 | NvrEvent::StorageState { .. }
                 | NvrEvent::Presence { .. }
+                | NvrEvent::PictureState { .. }
                 | NvrEvent::MotionSettingsChanged { .. },
             ) => {}
             Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
@@ -2253,6 +2428,32 @@ async fn log_metrics(shared: Arc<Shared>, interval: Duration, cancel: Cancellati
         previous_proc = current;
         previous_group = group;
     }
+}
+
+/// A segment interrupted on a destination that came back is recovered once
+/// left untouched this long (a segment being written changes every few
+/// seconds).
+const STALE_PART: Duration = Duration::from_secs(5 * 60);
+
+/// Recovers, a while after `dest` came back, the segments interrupted on it
+/// while it was away (the share went in the middle of a segment): without
+/// this they would wait for the next start of RustNVR.
+fn recover_after_outage(dest: &Destination) {
+    let (id, root) = (dest.id.clone(), dest.root.clone());
+    tokio::spawn(async move {
+        tokio::time::sleep(STALE_PART).await;
+        let Ok(report) =
+            tokio::task::spawn_blocking(move || recover_stale_tree(&root, STALE_PART)).await
+        else {
+            return;
+        };
+        if !report.recovered.is_empty() || !report.deleted.is_empty() {
+            info!(destination = %id, recovered = report.recovered.len(), deleted = report.deleted.len(), "recovered segments interrupted by the outage");
+        }
+        for (path, error) in &report.failed {
+            warn!(path = %path.display(), %error, "could not recover segment");
+        }
+    });
 }
 
 /// Longest wait for the check of one destination (a hung network share).
@@ -2341,7 +2542,10 @@ async fn run_disk_monitor(shared: Arc<Shared>, cancel: CancellationToken) {
             }
             match now {
                 Some(problem) => warn!(destination = %dest.id, %problem, "destination unusable"),
-                None => info!(destination = %dest.id, "destination usable again"),
+                None => {
+                    info!(destination = %dest.id, "destination usable again");
+                    recover_after_outage(dest);
+                }
             }
             let _ = shared.engine.events.send(NvrEvent::StorageState {
                 destination: dest.id.clone(),

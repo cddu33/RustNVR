@@ -98,6 +98,8 @@ pub(super) async fn run_events(
 ) {
     let (thumb_tx, mut thumbs) = mpsc::channel::<EventUpdate>(16);
     let mut ongoing: HashMap<CameraId, DetectionEvent> = HashMap::new();
+    // Motion started outside the schedule of its camera: ignored to its end.
+    let mut off_schedule: std::collections::HashSet<CameraId> = Default::default();
     // Manual events: their timers end them here.
     let (end_tx, mut ends) = mpsc::channel::<(CameraId, i64)>(16);
     let mut open_manual: HashMap<i64, CameraId> = HashMap::new();
@@ -114,6 +116,18 @@ pub(super) async fn run_events(
             update = updates.recv() => {
                 let Some(update) = update else { break };
                 match update {
+                    MotionUpdate::Started { camera, .. }
+                        if !scheduled(&camera_settings(&shared, &camera).await.schedule) =>
+                    {
+                        debug!(%camera, "motion outside the schedule: ignored");
+                        off_schedule.insert(camera);
+                    }
+                    MotionUpdate::Ended { camera, .. } if off_schedule.remove(&camera) => {}
+                    MotionUpdate::Crossing { camera, line, .. }
+                        if !scheduled(&camera_settings(&shared, &camera).await.schedule) =>
+                    {
+                        debug!(%camera, line, "crossing outside the schedule: ignored");
+                    }
                     MotionUpdate::Started { camera, start_ms, score, zones } => {
                         // Recording first: the database must not delay it.
                         if let Some(t) = shared.engine.trigger(&camera) {
@@ -161,6 +175,11 @@ pub(super) async fn run_events(
                     MotionUpdate::Crossing { camera, line, forward, at_ms } => {
                         // A picture may be analysed first: off this loop.
                         tokio::spawn(crossing(shared.clone(), db.clone(), camera, line, forward, at_ms));
+                    }
+                    // A failure: whatever the schedule.
+                    // (The WebSocket sends the camera again with it.)
+                    MotionUpdate::Picture { camera, problem } => {
+                        let _ = shared.engine.events.send(NvrEvent::PictureState { camera, problem });
                     }
                 }
             }
@@ -294,6 +313,66 @@ pub(super) async fn set_detection_paused(
     Ok(())
 }
 
+/// How often the schedules of the cameras are applied.
+const SCHEDULE_CHECK: Duration = Duration::from_secs(30);
+
+/// Starts the detection of the cameras entering a range of their schedule
+/// and stops it for those leaving it, so that it decodes nothing outside
+/// (motion found there would be ignored anyway).
+pub(super) async fn run_schedules(shared: Arc<Shared>, cancel: CancellationToken) {
+    let mut ticker = tokio::time::interval(SCHEDULE_CHECK);
+    loop {
+        tokio::select! {
+            _ = cancel.cancelled() => return,
+            _ = ticker.tick() => {}
+        }
+        if shared
+            .engine
+            .detection_paused
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            continue;
+        }
+        let mut guard = shared.state.lock().await;
+        let state: &mut State = &mut guard;
+        let mut changed = false;
+        let ids: Vec<CameraId> = state.running.keys().cloned().collect();
+        for id in ids {
+            let Some(settings) = state
+                .motion
+                .get(&id)
+                .filter(|s| s.enabled && !s.schedule.is_empty())
+                .cloned()
+            else {
+                continue;
+            };
+            let Some(rt) = state.running.get_mut(&id) else {
+                continue;
+            };
+            match (scheduled(&settings.schedule), rt.motion.is_some()) {
+                (true, false) => {
+                    shared.engine.start_motion(rt, Some(&settings));
+                    if rt.motion.is_some() {
+                        info!(camera = %id, "motion detection: its schedule starts");
+                        changed = true;
+                    }
+                }
+                (false, true) => {
+                    info!(camera = %id, "motion detection: its schedule ends");
+                    if let Some(old) = rt.motion.take() {
+                        old.stop().await;
+                    }
+                    changed = true;
+                }
+                _ => {}
+            }
+        }
+        if changed {
+            shared.publish(state);
+        }
+    }
+}
+
 /// Distance (fraction of the picture) from a line within which a recognized
 /// object is taken as the one crossing it.
 const AT_LINE: f32 = 0.25;
@@ -322,6 +401,26 @@ pub(super) fn at_line(o: &DetectedObject, line: &rustnvr_core::CrossingLine) -> 
         .any(|p| distance_to_segment(p, line.a, line.b) <= AT_LINE)
 }
 
+/// The picture of an event of `camera` now, privacy masks applied: the
+/// photo the camera gives when its settings ask for it (`camera_photo`),
+/// else (or when that fails) the current picture of `tap`.
+async fn event_picture(
+    shared: &Shared,
+    camera: &CameraId,
+    settings: &MotionSettings,
+    tap: &LiveTap,
+) -> Result<Bytes, String> {
+    let masks = settings.mask_rects();
+    if settings.camera_photo {
+        let photo = super::photo::take(shared, camera, &masks, settings.camera_photo_width).await;
+        super::photo::report(camera, &photo);
+        if photo.is_ok() {
+            return photo;
+        }
+    }
+    snapshot_jpeg(&shared.ffmpeg, tap, THUMBNAIL_WIDTH, &masks).await
+}
+
 /// Latest picture of `camera` (privacy masks applied), if it is running.
 async fn camera_picture(
     shared: &Shared,
@@ -332,14 +431,7 @@ async fn camera_picture(
         let state = shared.state.lock().await;
         state.running.get(camera).map(|rt| rt.detection_tap())
     }?;
-    match snapshot_jpeg(
-        &shared.ffmpeg,
-        &tap,
-        THUMBNAIL_WIDTH,
-        &settings.mask_rects(),
-    )
-    .await
-    {
+    match event_picture(shared, camera, settings, &tap).await {
         Ok(jpeg) => Some(jpeg),
         Err(e) => {
             debug!(%camera, error = %e, "no picture of the crossing");
@@ -379,7 +471,10 @@ async fn crossing(
             return;
         };
         let started = std::time::Instant::now();
-        match ai.analyze(&jpeg).await {
+        match ai
+            .analyze(&jpeg, night_vision(&shared, &camera).await)
+            .await
+        {
             Ok(objects) => {
                 let seen: Vec<DetectedObject> = objects
                     .iter()
@@ -431,7 +526,7 @@ async fn crossing(
         return;
     }
     // Today's count of the line, for MQTT.
-    let midnight = jiff::Zoned::now()
+    let midnight = jiff::ZonedDateTime::now()
         .start_of_day()
         .map_or(at_ms, |z| z.timestamp().as_millisecond());
     let today = db.crossings(midnight, at_ms + 1).await.map_or(0, |list| {
@@ -488,9 +583,40 @@ fn keep_picture(shared: &Shared, camera: &CameraId, jpeg: &Bytes, capture: Captu
     });
 }
 
+/// Weekday (1 = Monday) and minute of the day now, in the local time of the
+/// server.
+pub(super) fn local_week_minute() -> (u8, u16) {
+    week_minute(&jiff::ZonedDateTime::now())
+}
+
+/// Weekday (1 = Monday) and minute of the day of `at_ms` (milliseconds
+/// since the Unix epoch), in the local time of the server.
+pub(super) fn week_minute_at(at_ms: i64) -> (u8, u16) {
+    jiff::Timestamp::from_millisecond(at_ms)
+        .map(|t| week_minute(&t.to_zoned_datetime(jiff::tz::TimeZone::system())))
+        .unwrap_or_else(|_| local_week_minute())
+}
+
+fn week_minute(at: &jiff::ZonedDateTime) -> (u8, u16) {
+    let day = u8::try_from(at.weekday().to_monday_one_offset()).unwrap_or(1);
+    let minute = u16::try_from(i32::from(at.hour()) * 60 + i32::from(at.minute())).unwrap_or(0);
+    (day, minute)
+}
+
+/// Whether `schedule` is active now (always without ranges).
+pub(super) fn scheduled(schedule: &[rustnvr_core::schedule::TimeRange]) -> bool {
+    let (day, minute) = local_week_minute();
+    rustnvr_core::schedule::active(schedule, day, minute)
+}
+
+/// Whether `camera` films in night vision, when known (see `night`).
+pub(super) async fn night_vision(shared: &Shared, camera: &CameraId) -> Option<bool> {
+    shared.state.lock().await.night.get(camera).copied()
+}
+
 /// Local midnight of today, in milliseconds since the Unix epoch.
 fn local_midnight_ms() -> i64 {
-    let now = jiff::Zoned::now();
+    let now = jiff::ZonedDateTime::now();
     now.start_of_day()
         .map_or(now.timestamp().as_millisecond(), |z| {
             z.timestamp().as_millisecond()
@@ -582,7 +708,7 @@ pub(super) async fn reset_presence(
 /// from zero.
 pub(super) async fn run_presence_midnight(shared: Arc<Shared>, cancel: CancellationToken) {
     loop {
-        let wait = jiff::Zoned::now()
+        let wait = jiff::ZonedDateTime::now()
             .tomorrow()
             .and_then(|d| d.start_of_day())
             .ok()
@@ -623,8 +749,8 @@ async fn take_thumbnail(
             .map(|rt| rt.detection_tap())
     };
     let Some(tap) = tap else { return };
-    let masks = camera_settings(&shared, &event.camera).await.mask_rects();
-    match snapshot_jpeg(&shared.ffmpeg, &tap, THUMBNAIL_WIDTH, &masks).await {
+    let settings = camera_settings(&shared, &event.camera).await;
+    match event_picture(&shared, &event.camera, &settings, &tap).await {
         Ok(jpeg) => {
             if let Err(e) = db.set_thumbnail(&event, &jpeg).await {
                 warn!(camera = %event.camera, error = %e, "cannot store event thumbnail");
@@ -651,8 +777,10 @@ async fn take_thumbnail(
 /// Recognizes objects in the pictures of `event`: the thumbnail first, then
 /// a new picture every few seconds while the event lasts and nothing is
 /// recognized (a person entering the picture after the start of the motion),
-/// up to the configured number of pictures. The picture where objects are
-/// found becomes the thumbnail of the event.
+/// up to the configured number of pictures; then, if set, one picture every
+/// `watch` while the event still lasts (rain or wind can keep a motion going
+/// for minutes, and someone passing meanwhile must still be seen). The
+/// picture where objects are found becomes the thumbnail of the event.
 async fn recognize(
     shared: &Shared,
     ai: &rustnvr_ai::Analyzer,
@@ -663,12 +791,16 @@ async fn recognize(
     done: &mpsc::Sender<EventUpdate>,
 ) {
     let (max_pictures, interval) = ai.schedule();
+    let watch = ai.watch();
     // Objects chosen for this camera (empty: all those of the settings).
     let wanted = camera_settings(shared, &event.camera).await;
     let mut jpeg = thumbnail;
-    for picture in 1..=max_pictures {
+    let mut picture: u32 = 0;
+    loop {
+        picture += 1;
+        let night = night_vision(shared, &event.camera).await;
         let started = std::time::Instant::now();
-        let found = match ai.analyze(&jpeg).await {
+        let found = match ai.analyze(&jpeg, night).await {
             Ok(found) => found,
             Err(e) => {
                 // Do not insist with a provider that does not answer.
@@ -676,7 +808,7 @@ async fn recognize(
                 return;
             }
         };
-        let objects = place(found.clone(), &wanted);
+        let mut objects = place(found.clone(), &wanted);
         let ms = started.elapsed().as_millis() as u64;
         keep_picture(
             shared,
@@ -706,6 +838,22 @@ async fn recognize(
                     jpeg: jpeg.clone(),
                 });
             }
+            let plates = shared
+                .ai_settings
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .0
+                .plates;
+            if plates && super::plates::has_vehicle(&objects) {
+                super::plates::read(
+                    shared,
+                    &event.camera,
+                    &mut objects,
+                    &jpeg,
+                    &wanted.mask_rects(),
+                )
+                .await;
+            }
             if let Err(e) = db.set_objects(event.id, &objects).await {
                 warn!(camera = %event.camera, error = %e, "cannot store recognized objects");
                 return;
@@ -723,23 +871,38 @@ async fn recognize(
             return;
         }
         debug!(camera = %event.camera, id = event.id, picture, ms, "nothing recognized");
-        if picture == max_pictures {
+        let Some(wait) = next_picture(picture, max_pictures, interval, watch) else {
             return;
-        }
-        tokio::time::sleep(interval).await;
+        };
+        tokio::time::sleep(wait).await;
         // Stop with the event.
         match db.event(event.id).await {
             Ok(Some(e)) if e.end_ms.is_none() => {}
             _ => return,
         }
-        jpeg = match snapshot_jpeg(&shared.ffmpeg, tap, THUMBNAIL_WIDTH, &wanted.mask_rects()).await
-        {
+        jpeg = match event_picture(shared, &event.camera, &wanted, tap).await {
             Ok(j) => j,
             Err(e) => {
                 debug!(camera = %event.camera, error = %e, "no picture to analyse");
                 return;
             }
         };
+    }
+}
+
+/// The delay before the picture after `picture` (1 for the first) when
+/// nothing was recognized: `interval` up to `max_pictures`, then `watch`;
+/// `None` to stop.
+fn next_picture(
+    picture: u32,
+    max_pictures: u32,
+    interval: Duration,
+    watch: Option<Duration>,
+) -> Option<Duration> {
+    if picture < max_pictures {
+        Some(interval)
+    } else {
+        watch
     }
 }
 
@@ -804,8 +967,17 @@ pub(super) async fn set_motion(
         .await
         .map_err(|e| ControlError::Internal(e.to_string()))?;
     let enabled = settings.enabled;
+    // Muting the notifications, the time-lapse or the camera photo alone
+    // leave the detection running.
+    let restart = state.motion.get(&id).is_none_or(|old| {
+        let mut same = old.clone();
+        same.mute_notifications = settings.mute_notifications;
+        same.timelapse = settings.timelapse;
+        same.camera_photo = settings.camera_photo;
+        same != settings
+    });
     state.motion.insert(id.clone(), settings);
-    if let Some(rt) = state.running.get_mut(&id) {
+    if restart && let Some(rt) = state.running.get_mut(&id) {
         if let Some(old) = rt.motion.take() {
             old.stop().await;
         }
@@ -969,6 +1141,10 @@ impl NvrView for MqttBridge {
                             .is_some_and(|m| m.status.borrow().active),
                         audio_enabled: c.record.audio,
                         active: c.enabled && !state.paused.contains(&c.id),
+                        notifications: !state
+                            .motion
+                            .get(&c.id)
+                            .is_some_and(|m| m.mute_notifications),
                         onvif: c.onvif.is_some(),
                         night: state.night.get(&c.id).copied(),
                         device: shared.ptz.device(c.id.as_str()).map(|d| {
@@ -990,6 +1166,7 @@ impl NvrView for MqttBridge {
                         } else {
                             Vec::new()
                         },
+                        ptz: c.onvif.is_some() && shared.ptz.is_motorised(c.id.as_str()),
                     }
                 })
                 .collect()
@@ -1090,6 +1267,27 @@ impl NvrView for MqttBridge {
         })
     }
 
+    fn set_notifications(
+        &self,
+        camera: CameraId,
+        enabled: bool,
+    ) -> BoxFuture<'_, Result<(), String>> {
+        Box::pin(async move {
+            let shared = self.0.upgrade().ok_or("NVR arrêté")?;
+            let mut settings = Controller(shared.clone())
+                .motion(camera.to_string())
+                .await
+                .map_err(|e| e.to_string())?;
+            if settings.mute_notifications == !enabled {
+                return Ok(());
+            }
+            settings.mute_notifications = !enabled;
+            set_motion(&shared, camera.as_str(), settings)
+                .await
+                .map_err(|e| e.to_string())
+        })
+    }
+
     fn reset_presence(&self, camera: CameraId, label: String) -> BoxFuture<'_, Result<(), String>> {
         Box::pin(async move {
             let shared = self.0.upgrade().ok_or("NVR arrêté")?;
@@ -1110,6 +1308,20 @@ impl NvrView for MqttBridge {
         Box::pin(async move {
             let shared = self.0.upgrade().ok_or("NVR arrêté")?;
             super::ptz::goto_name(&shared, camera.as_str(), &name)
+                .await
+                .map_err(|e| e.to_string())
+        })
+    }
+
+    fn ptz_step(
+        &self,
+        camera: CameraId,
+        step: rustnvr_mqtt::PtzStep,
+    ) -> BoxFuture<'_, Result<(), String>> {
+        Box::pin(async move {
+            let shared = self.0.upgrade().ok_or("NVR arrêté")?;
+            let (pan, tilt, zoom) = step.velocity();
+            super::ptz::step(&shared, camera.as_str(), pan, tilt, zoom)
                 .await
                 .map_err(|e| e.to_string())
         })
@@ -1571,11 +1783,14 @@ pub(super) fn ai_view(shared: &Arc<Shared>) -> AiView {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
+    let health = shared.ai().map(|a| a.health()).unwrap_or_default();
     AiView {
         settings,
         active: shared.ai().map(|a| a.provider().to_owned()),
         device: shared.ai().and_then(|a| a.device()),
         error,
+        failures: health.failures,
+        failure: health.error,
         onnx_available: cfg!(feature = "onnx"),
         detection_ready: shared.database.is_some() && shared.ffmpeg_ok,
         managed: shared.managed_ai_file.as_ref().is_some_and(|p| p.is_file()),
@@ -1583,7 +1798,39 @@ pub(super) fn ai_view(shared: &Arc<Shared>) -> AiView {
             .iter()
             .map(|m| model_view(shared, m, None))
             .collect(),
+        plate_models: rustnvr_ai::models::PLATE_MODELS
+            .iter()
+            .map(|m| model_view(shared, m, None))
+            .collect(),
+        edgetpu_available: cfg!(feature = "edgetpu"),
+        edgetpu_models: rustnvr_ai::models::EDGETPU_MODELS
+            .iter()
+            .map(|m| model_view(shared, m, None))
+            .collect(),
+        edgetpu_runtime: edgetpu_runtime().ok(),
+        edgetpu_runtime_error: edgetpu_runtime().err(),
+        corals: super::coral::scan(std::path::Path::new("/sys"), std::path::Path::new("/dev")),
     }
+}
+
+/// TensorFlow Lite and libedgetpu as loaded, or why they are not.
+#[cfg(feature = "edgetpu")]
+fn edgetpu_runtime() -> Result<String, String> {
+    rustnvr_ai::edgetpu::runtime()
+}
+
+#[cfg(not(feature = "edgetpu"))]
+fn edgetpu_runtime() -> Result<String, String> {
+    Err("RustNVR compilé sans la fonction « edgetpu »".to_owned())
+}
+
+/// Whether `settings` use a device only one user may open (a Coral): the
+/// analyzer in place must release it before the new one opens it.
+fn exclusive(settings: &AiConfig) -> bool {
+    matches!(
+        settings.provider,
+        Some(rustnvr_core::config::AiProviderConfig::Edgetpu { .. })
+    )
 }
 
 /// Directory of the downloaded models.
@@ -1624,6 +1871,12 @@ pub(super) async fn ai_download_model(
     match rustnvr_ai::models::download(model, &models_dir(shared)).await {
         Ok(path) => {
             info!(model = model.id, path = %path.display(), ms = started.elapsed().as_millis() as u64, "AI model ready");
+            if rustnvr_ai::models::PLATE_MODELS
+                .iter()
+                .any(|m| m.id == model.id)
+            {
+                shared.plates.forget().await;
+            }
             Ok(model_view(shared, model, Some(true)))
         }
         Err(e) => {
@@ -1640,19 +1893,56 @@ pub(super) async fn set_ai(shared: &Arc<Shared>, settings: AiConfig) -> Result<(
         ControlError::Internal("no configuration file to store settings next to".into())
     })?;
     let ready = shared.database.is_some() && shared.ffmpeg_ok;
-    // Loading a model takes a moment: off the async runtime.
-    let candidate = settings.clone();
-    let (analyzer, error) = tokio::task::spawn_blocking(move || start_ai(&candidate, ready))
-        .await
-        .map_err(|e| ControlError::Internal(e.to_string()))?;
-    if settings.provider.is_some()
-        && let Some(e) = &error
-    {
-        return Err(ControlError::Invalid(e.clone()));
+    // A Coral can be opened by one user only: the analyzer in place lets
+    // the pictures it has finish and releases it first.
+    let previous = shared
+        .ai_settings
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .0
+        .clone();
+    let released = exclusive(&settings) && exclusive(&previous);
+    if released {
+        let old = shared.ai.write().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(old) = old {
+            old.close().await;
+        }
     }
-    ai_store::save(&path, &settings)
-        .map_err(|e| ControlError::Internal(format!("cannot write {}: {e}", path.display())))?;
-    *shared.ai.write().unwrap_or_else(|e| e.into_inner()) = analyzer;
+    // Loading a model takes a moment: off the async runtime.
+    let start = |candidate: AiConfig| async move {
+        tokio::task::spawn_blocking(move || start_ai(&candidate, ready))
+            .await
+            .map_err(|e| ControlError::Internal(e.to_string()))
+    };
+    let (analyzer, error) = start(settings.clone()).await?;
+    let failed = match (&error, settings.provider.is_some()) {
+        (Some(e), true) => Some(ControlError::Invalid(e.clone())),
+        _ => ai_store::save(&path, &settings)
+            .err()
+            .map(|e| ControlError::Internal(format!("cannot write {}: {e}", path.display()))),
+    };
+    if let Some(failed) = failed {
+        if let Some(new) = analyzer {
+            new.close().await;
+        }
+        if released {
+            // Back to the analyzer in place before.
+            let (back, _) = start(previous).await?;
+            *shared.ai.write().unwrap_or_else(|e| e.into_inner()) = back;
+        }
+        return Err(failed);
+    }
+    let replaced = std::mem::replace(
+        &mut *shared.ai.write().unwrap_or_else(|e| e.into_inner()),
+        analyzer,
+    );
+    // A Coral replaced by another provider is released once its pictures
+    // are done; other analyzers stop with the last event using them.
+    if let Some(old) = replaced
+        && exclusive(&previous)
+    {
+        tokio::spawn(async move { old.close().await });
+    }
     *shared.ai_settings.lock().unwrap_or_else(|e| e.into_inner()) = (settings, error);
     if let Some(api) = shared.api.get() {
         api.set_ai_provider(shared.ai().map(|a| a.provider().to_owned()));
@@ -1748,6 +2038,7 @@ pub(super) async fn ai_test(
     let jpeg = snapshot_jpeg(&shared.ffmpeg, &tap, THUMBNAIL_WIDTH, &wanted.mask_rects())
         .await
         .map_err(|e| ControlError::Invalid(format!("pas d'image de la caméra : {e}")))?;
+    let night = night_vision(shared, &camera).await;
     let started = std::time::Instant::now();
     let found = ai
         .detect_all(&jpeg)
@@ -1763,7 +2054,7 @@ pub(super) async fn ai_test(
             .filter(|o| o.score >= 0.2)
             .map(|mut o| {
                 let located = wanted.locate(&o);
-                let kept = ai.keeps(&o) && located.is_some();
+                let kept = ai.keeps(&o, night) && located.is_some();
                 o.zone = located.flatten();
                 AiTestObject { kept, object: o }
             })
@@ -1781,6 +2072,19 @@ mod tests {
     use rustnvr_core::{CrossingDirection, CrossingLine};
 
     #[test]
+    fn keeps_looking_while_a_long_event_lasts() {
+        let (i, w) = (Duration::from_secs(3), Duration::from_secs(30));
+        // The first pictures every 3 s, then every 30 s for as long as needed.
+        assert_eq!(next_picture(1, 5, i, Some(w)), Some(i));
+        assert_eq!(next_picture(4, 5, i, Some(w)), Some(i));
+        assert_eq!(next_picture(5, 5, i, Some(w)), Some(w));
+        assert_eq!(next_picture(40, 5, i, Some(w)), Some(w));
+        // Without watching: 5 pictures and no more.
+        assert_eq!(next_picture(4, 5, i, None), Some(i));
+        assert_eq!(next_picture(5, 5, i, None), None);
+    }
+
+    #[test]
     fn finds_the_object_at_the_line() {
         // A gate across the bottom of the picture.
         let gate = CrossingLine {
@@ -1796,6 +2100,8 @@ mod tests {
             score: 0.9,
             bbox: Some(bbox),
             zone: None,
+            plate: None,
+            plate_owner: None,
         };
         // Feet on the gate.
         assert!(at_line(&person([0.4, 0.3, 0.5, 0.72]), &gate));

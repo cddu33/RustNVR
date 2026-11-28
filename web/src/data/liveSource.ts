@@ -94,6 +94,16 @@ export function createLiveSource(): DataSource {
             case 'recorder_error':
               store.notify('error', t(`Erreur d'écriture : ${msg.message}`, `Write error: ${msg.message}`), msg.camera)
               break
+            case 'journey': {
+              const j = msg.journey
+              store.setJourney(j.events, j.id)
+              if (j.ended) {
+                const cams = store.getState().cameras
+                const path = j.cameras.map((id) => cams.find((x) => x.id === id)?.name ?? id).join(' → ')
+                store.notify('info', t(`Trajet : ${objectLabel(j.label)} — ${path}`, `Journey: ${objectLabel(j.label)} — ${path}`), j.cameras[0] ?? null)
+              }
+              break
+            }
             case 'crossing': {
               // Only crossings checked by the AI: lines counting anything
               // moving would flood the bell.
@@ -122,10 +132,10 @@ export function createLiveSource(): DataSource {
       // (optional AI provider).
       if (q.kinds?.length === 0) return []
       try {
-        const all = await getEvents({ camera: q.camera, fromMs: q.fromMs, toMs: q.toMs })
+        // Objects and zones are searched by the server: a whole month fits.
         const kinds = q.kinds
-        if (!kinds || kinds.includes('motion')) return all
-        return all.filter((e) => e.objects.some((o) => kinds.some((k) => OBJECT_KINDS[k]?.includes(o.label))))
+        const objects = !kinds || kinds.includes('motion') ? null : kinds.flatMap((k) => OBJECT_KINDS[k] ?? [])
+        return await getEvents({ camera: q.camera, fromMs: q.fromMs, toMs: q.toMs, limit: 1000, objects, zones: q.zones ?? null, plate: q.plate ?? null })
       } catch (e) {
         if (e instanceof ApiError && e.status === 503) {
           throw new UnavailableError('GET /api/v1/events', t("Ce serveur n'enregistre pas d'événements (base de données indisponible).", "This server does not record events (database unavailable)."))

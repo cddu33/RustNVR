@@ -2,20 +2,33 @@
 //!
 //! RustNVR ships no model and recognition is disabled by default. A provider
 //! implements [`ObjectDetector`]: the HTTP API of DeepStack / CodeProject.AI
-//! Server, run separately, or (`onnx` feature) a YOLOX ONNX model run in
-//! process by tract ([`onnx`]).
+//! Server, run separately, (`onnx` feature) a YOLOX ONNX model run in
+//! process by ONNX Runtime or tract ([`onnx`]), or (`edgetpu` feature) an
+//! SSD model run on a Google Coral ([`edgetpu`]).
 
+#[cfg(feature = "edgetpu")]
+pub mod edgetpu;
+#[cfg(any(feature = "onnx", feature = "edgetpu"))]
+mod labels;
 pub mod models;
 #[cfg(feature = "onnx")]
 pub mod onnx;
+#[cfg(feature = "onnx")]
+mod ort_engine;
+#[cfg(any(feature = "onnx", feature = "edgetpu"))]
+mod picture;
+#[cfg(feature = "onnx")]
+pub mod plates;
+#[cfg(any(feature = "onnx", feature = "edgetpu"))]
+mod worker;
 
 use rustnvr_core::config::{AiConfig, AiNight, AiProviderConfig};
 use rustnvr_core::{DetectedObject, Secret};
 use serde::Deserialize;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 /// A boxed future, for providers used as trait objects.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -45,6 +58,43 @@ pub trait ObjectDetector: Send + Sync {
     fn device(&self) -> Option<String> {
         None
     }
+    /// Releases what the provider holds (a Coral can be opened by one user
+    /// only), once the analyses already queued are done; later analyses
+    /// fail. Nothing to do for most providers.
+    fn close(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async {})
+    }
+}
+
+/// How the analyses of an [`Analyzer`] went lately.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AiHealth {
+    /// Analyses that failed in a row (0 after a success).
+    pub failures: u32,
+    /// Error of the last failure, while they fail.
+    pub error: Option<String>,
+    /// When the first of these failures happened.
+    pub failing_since: Option<Instant>,
+    /// When an analysis last succeeded.
+    pub last_ok: Option<Instant>,
+}
+
+impl AiHealth {
+    fn record<T>(&mut self, result: &Result<T, AiError>, now: Instant) {
+        match result {
+            Ok(_) => {
+                *self = AiHealth {
+                    last_ok: Some(now),
+                    ..AiHealth::default()
+                };
+            }
+            Err(e) => {
+                self.failures = self.failures.saturating_add(1);
+                self.error = Some(e.to_string());
+                self.failing_since.get_or_insert(now);
+            }
+        }
+    }
 }
 
 /// A provider with the filters of the configuration.
@@ -58,6 +108,10 @@ pub struct Analyzer {
     timeout: Duration,
     max_pictures: u32,
     interval: Duration,
+    /// Then one picture every so often while the event lasts.
+    watch: Option<Duration>,
+    /// Shared by the clones of this analyzer.
+    health: Arc<Mutex<AiHealth>>,
 }
 
 impl std::fmt::Debug for Analyzer {
@@ -96,12 +150,16 @@ impl Analyzer {
                 )?)
             }
             #[cfg(feature = "onnx")]
-            Some(AiProviderConfig::Onnx { model }) => {
+            Some(AiProviderConfig::Onnx { model, accelerator }) => {
                 let started = std::time::Instant::now();
-                let detector = onnx::OnnxDetector::load(model)?;
+                let detector = onnx::OnnxDetector::load_on(model, *accelerator)?;
                 tracing::info!(
                     model = %model.display(),
                     input = detector.input_size(),
+                    engine = detector.engine(),
+                    device = %detector.device(),
+                    threads = detector.threads(),
+                    library = detector.library().map(|p| p.display().to_string()),
                     ms = started.elapsed().as_millis() as u64,
                     "object recognition model loaded"
                 );
@@ -114,11 +172,33 @@ impl Analyzer {
                         .to_owned(),
                 );
             }
+            #[cfg(feature = "edgetpu")]
+            Some(AiProviderConfig::Edgetpu { model, device }) => {
+                let started = std::time::Instant::now();
+                let detector = edgetpu::EdgeTpuDetector::load(model, device.as_deref())?;
+                tracing::info!(
+                    model = %model.display(),
+                    device = detector.device(),
+                    input = ?detector.input_size(),
+                    libraries = detector.libraries(),
+                    ms = started.elapsed().as_millis() as u64,
+                    "object recognition model loaded"
+                );
+                Arc::new(edgetpu::SharedEdgeTpu::new(detector)?)
+            }
+            #[cfg(not(feature = "edgetpu"))]
+            Some(AiProviderConfig::Edgetpu { .. }) => {
+                return Err(
+                    "ai.provider edgetpu: this RustNVR was built without the `edgetpu` feature"
+                        .to_owned(),
+                );
+            }
         };
         Ok(Some(Self {
             max_pictures: config.max_pictures.max(1),
             night: config.night.clone(),
             interval: Duration::from_secs(config.interval_seconds.max(1)),
+            watch: (config.watch_seconds > 0).then(|| Duration::from_secs(config.watch_seconds)),
             ..Self::new(
                 detector,
                 config.min_score,
@@ -143,12 +223,29 @@ impl Analyzer {
             timeout,
             max_pictures: 1,
             interval: Duration::from_secs(3),
+            watch: None,
+            health: Arc::default(),
         }
+    }
+
+    /// How its analyses of events and crossings went lately (the tests of
+    /// the settings do not count).
+    pub fn health(&self) -> AiHealth {
+        self.health
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// Pictures to analyse per event at most, and the delay between them.
     pub fn schedule(&self) -> (u32, Duration) {
         (self.max_pictures, self.interval)
+    }
+
+    /// After those pictures, the delay between two pictures while the event
+    /// lasts and nothing is recognized; `None`: no more pictures.
+    pub fn watch(&self) -> Option<Duration> {
+        self.watch
     }
 
     /// Provider name.
@@ -161,9 +258,27 @@ impl Analyzer {
         self.detector.device()
     }
 
+    /// Releases the device of the provider (a Coral) once the analyses
+    /// already queued are done, before another analyzer opens it; this
+    /// analyzer and its clones then fail.
+    pub async fn close(&self) {
+        self.detector.close().await;
+    }
+
     /// Objects in `jpeg` that pass the filters, most confident first.
-    pub async fn analyze(&self, jpeg: &[u8]) -> Result<Vec<DetectedObject>, AiError> {
-        Ok(self.filter(self.detect_all(jpeg).await?))
+    /// `night_vision`: whether the camera films in night vision, when known
+    /// (the night threshold may follow it).
+    pub async fn analyze(
+        &self,
+        jpeg: &[u8],
+        night_vision: Option<bool>,
+    ) -> Result<Vec<DetectedObject>, AiError> {
+        let found = self.detect_all(jpeg).await;
+        self.health
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record(&found, Instant::now());
+        Ok(self.filter(found?, night_vision))
     }
 
     /// Everything the provider finds in `jpeg`, before the filters (to try
@@ -176,26 +291,33 @@ impl Analyzer {
         Ok(found)
     }
 
-    fn min_score_at(&self, minute: u16) -> f32 {
+    fn min_score_at(&self, minute: u16, night_vision: Option<bool>) -> f32 {
         match &self.night {
-            Some(n) if n.contains(minute) => n.min_score,
+            Some(n) if n.is_night(minute, night_vision) => n.min_score,
             _ => self.min_score,
         }
     }
 
-    /// Whether `o` passes the confidence (of this time of day) and label
-    /// filters.
-    pub fn keeps(&self, o: &DetectedObject) -> bool {
-        self.keeps_at(o, local_minute())
+    /// Whether `o` passes the confidence (of this time of day, or of the
+    /// camera's night vision) and label filters.
+    pub fn keeps(&self, o: &DetectedObject, night_vision: Option<bool>) -> bool {
+        self.keeps_at(o, local_minute(), night_vision)
     }
 
-    fn keeps_at(&self, o: &DetectedObject, minute: u16) -> bool {
-        o.score >= self.min_score_at(minute)
+    fn keeps_at(&self, o: &DetectedObject, minute: u16, night_vision: Option<bool>) -> bool {
+        o.score >= self.min_score_at(minute, night_vision)
             && (self.labels.is_empty() || self.labels.iter().any(|l| l == &o.label))
     }
 
-    fn filter(&self, objects: Vec<DetectedObject>) -> Vec<DetectedObject> {
-        let mut kept: Vec<DetectedObject> = objects.into_iter().filter(|o| self.keeps(o)).collect();
+    fn filter(
+        &self,
+        objects: Vec<DetectedObject>,
+        night_vision: Option<bool>,
+    ) -> Vec<DetectedObject> {
+        let mut kept: Vec<DetectedObject> = objects
+            .into_iter()
+            .filter(|o| self.keeps(o, night_vision))
+            .collect();
         kept.sort_by(|a, b| b.score.total_cmp(&a.score));
         kept
     }
@@ -203,7 +325,7 @@ impl Analyzer {
 
 /// Minute of the day now (0..1440), in the local time of the server.
 fn local_minute() -> u16 {
-    let now = jiff::Zoned::now();
+    let now = jiff::ZonedDateTime::now();
     u16::try_from(i32::from(now.hour()) * 60 + i32::from(now.minute())).unwrap_or(0)
 }
 
@@ -291,7 +413,7 @@ impl DeepStackHttp {
         if let Some(key) = &self.api_key {
             form = form.text("api_key", key.expose().to_owned());
         }
-        let reply: DeepStackReply = self
+        let response = self
             .client
             .post(&self.endpoint)
             .multipart(form)
@@ -299,10 +421,16 @@ impl DeepStackHttp {
             .await
             .map_err(http)?
             .error_for_status()
-            .map_err(http)?
-            .json()
+            .map_err(http)?;
+        // A list of objects fits in a few KiB; a longer reply is refused.
+        let (body, cut) = read_capped(response, MAX_REPLY)
             .await
             .map_err(|e| AiError::Provider(format!("unreadable reply: {}", e.without_url())))?;
+        if cut {
+            return Err(AiError::Provider("reply too large".to_owned()));
+        }
+        let reply: DeepStackReply = serde_json::from_slice(&body)
+            .map_err(|e| AiError::Provider(format!("unreadable reply: {e}")))?;
         if !reply.success {
             return Err(AiError::Provider(
                 reply.error.unwrap_or_else(|| "success = false".to_owned()),
@@ -328,6 +456,8 @@ impl DeepStackHttp {
                 label: p.label,
                 score: p.confidence,
                 zone: None,
+                plate: None,
+                plate_owner: None,
             })
             .collect())
     }
@@ -420,9 +550,31 @@ pub fn jpeg_size(jpeg: &[u8]) -> Option<(u32, u32)> {
     }
 }
 
+/// Largest reply read from an HTTP provider.
+const MAX_REPLY: usize = 1 << 20;
+
+/// Reads at most `max` bytes of `response`. The flag is true when the body
+/// was longer and has been cut: a server cannot make us hold an endless reply.
+async fn read_capped(
+    mut response: reqwest::Response,
+    max: usize,
+) -> Result<(Vec<u8>, bool), reqwest::Error> {
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        let room = max - body.len();
+        if chunk.len() > room {
+            body.extend_from_slice(&chunk[..room]);
+            return Ok((body, true));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok((body, false))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rustnvr_core::config::AiNightWhen;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     /// A minimal JPEG header: SOI, an APP0 segment, SOF0 for 320×240.
@@ -447,6 +599,55 @@ mod tests {
         }
     }
 
+    /// Fails while its switch is on.
+    struct Flaky(std::sync::atomic::AtomicBool);
+    impl ObjectDetector for Flaky {
+        fn name(&self) -> &str {
+            "flaky"
+        }
+        fn detect<'a>(
+            &'a self,
+            _jpeg: &'a [u8],
+        ) -> BoxFuture<'a, Result<Vec<DetectedObject>, AiError>> {
+            let fail = self.0.load(std::sync::atomic::Ordering::Relaxed);
+            Box::pin(async move {
+                if fail {
+                    Err(AiError::Unreachable("connection refused".into()))
+                } else {
+                    Ok(Vec::new())
+                }
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn failures_in_a_row_are_counted_until_a_success() {
+        let flaky = Arc::new(Flaky(true.into()));
+        let analyzer = Analyzer::new(flaky.clone(), 0.5, Vec::new(), Duration::from_secs(5));
+        assert_eq!(analyzer.health(), AiHealth::default());
+        let copy = analyzer.clone();
+        for _ in 0..3 {
+            assert!(copy.analyze(&jpeg(), None).await.is_err());
+        }
+        // Shared by the clones.
+        let h = analyzer.health();
+        assert_eq!(h.failures, 3);
+        assert_eq!(
+            h.error.as_deref(),
+            Some("provider unreachable: connection refused")
+        );
+        assert!(h.failing_since.is_some() && h.last_ok.is_none());
+        flaky.0.store(false, std::sync::atomic::Ordering::Relaxed);
+        assert!(analyzer.analyze(&jpeg(), None).await.is_ok());
+        let h = analyzer.health();
+        assert_eq!((h.failures, h.error, h.failing_since), (0, None, None));
+        assert!(h.last_ok.is_some());
+        // The tests of the settings do not count.
+        flaky.0.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(analyzer.detect_all(&jpeg()).await.is_err());
+        assert_eq!(analyzer.health().failures, 0);
+    }
+
     #[test]
     fn a_higher_confidence_is_needed_at_night() {
         let mut analyzer = Analyzer::new(
@@ -457,6 +658,7 @@ mod tests {
         );
         analyzer.night = Some(AiNight {
             min_score: 0.8,
+            when: AiNightWhen::Hours,
             from: "20:00".into(),
             to: "07:00".into(),
         });
@@ -465,27 +667,41 @@ mod tests {
             score,
             bbox: None,
             zone: None,
+            plate: None,
+            plate_owner: None,
         };
         let at = |h: u16, m: u16| h * 60 + m;
         // Day: 0.6 is enough; night (across midnight): it is not.
-        assert!(analyzer.keeps_at(&person(0.6), at(12, 0)));
-        assert!(analyzer.keeps_at(&person(0.6), at(19, 59)));
-        assert!(!analyzer.keeps_at(&person(0.6), at(20, 0)));
-        assert!(!analyzer.keeps_at(&person(0.6), at(3, 0)));
-        assert!(analyzer.keeps_at(&person(0.85), at(3, 0)));
-        assert!(analyzer.keeps_at(&person(0.6), at(7, 0)));
-        assert_eq!(analyzer.min_score_at(at(23, 30)), 0.8);
+        assert!(analyzer.keeps_at(&person(0.6), at(12, 0), None));
+        assert!(analyzer.keeps_at(&person(0.6), at(19, 59), None));
+        assert!(!analyzer.keeps_at(&person(0.6), at(20, 0), None));
+        assert!(!analyzer.keeps_at(&person(0.6), at(3, 0), None));
+        assert!(analyzer.keeps_at(&person(0.85), at(3, 0), None));
+        assert!(analyzer.keeps_at(&person(0.6), at(7, 0), None));
+        assert_eq!(analyzer.min_score_at(at(23, 30), None), 0.8);
         // A night within the day (a dark garage, 13:00-15:00).
         analyzer.night = Some(AiNight {
             min_score: 0.9,
+            when: AiNightWhen::Hours,
             from: "13:00".into(),
             to: "15:00".into(),
         });
-        assert_eq!(analyzer.min_score_at(at(14, 0)), 0.9);
-        assert_eq!(analyzer.min_score_at(at(15, 0)), 0.5);
+        assert_eq!(analyzer.min_score_at(at(14, 0), None), 0.9);
+        assert_eq!(analyzer.min_score_at(at(15, 0), None), 0.5);
+        // Following the camera's night vision; the hours while not known.
+        analyzer.night = Some(AiNight {
+            min_score: 0.8,
+            when: AiNightWhen::NightVision,
+            from: "20:00".into(),
+            to: "07:00".into(),
+        });
+        assert_eq!(analyzer.min_score_at(at(12, 0), Some(true)), 0.8);
+        assert_eq!(analyzer.min_score_at(at(23, 0), Some(false)), 0.5);
+        assert_eq!(analyzer.min_score_at(at(23, 0), None), 0.8);
+        assert!(!analyzer.keeps_at(&person(0.6), at(12, 0), Some(true)));
         // Without a night: the day threshold all the time.
         analyzer.night = None;
-        assert_eq!(analyzer.min_score_at(at(2, 0)), 0.5);
+        assert_eq!(analyzer.min_score_at(at(2, 0), None), 0.5);
         assert!(local_minute() < 1440);
     }
 
@@ -562,8 +778,11 @@ mod tests {
             timeout_seconds: 5,
             max_pictures: 4,
             interval_seconds: 2,
+            watch_seconds: 60,
             keep_pictures: false,
+            plates: false,
             night: None,
+            known_plates: Vec::new(),
         };
         let analyzer = Analyzer::from_config(&config, |_| Some("s3cret".into()))
             .expect("config")
@@ -571,7 +790,8 @@ mod tests {
         assert_eq!(analyzer.provider(), "deepstack_http");
         assert_eq!(analyzer.device(), None, "unknown before the first answer");
         assert_eq!(analyzer.schedule(), (4, Duration::from_secs(2)));
-        let found = analyzer.analyze(&jpeg()).await.expect("analyze");
+        assert_eq!(analyzer.watch(), Some(Duration::from_secs(60)));
+        let found = analyzer.analyze(&jpeg(), None).await.expect("analyze");
         assert_eq!(
             found.iter().map(|o| o.label.as_str()).collect::<Vec<_>>(),
             ["person", "car"]

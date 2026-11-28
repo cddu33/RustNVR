@@ -103,6 +103,8 @@ impl Destination {
 /// one starts after the retry delay, on the fallback if needed).
 pub struct DestinationStore {
     camera_label: String,
+    /// The destination's name, for the log of a segment moved off it.
+    primary_label: String,
     primary: Destination,
     primary_store: FsStore,
     fallback: Option<FsStore>,
@@ -114,16 +116,12 @@ impl DestinationStore {
     pub fn new(camera: &CameraId, primary: Destination, fallback: Option<PathBuf>) -> Self {
         Self {
             camera_label: camera.to_string(),
+            primary_label: primary.id.clone(),
             primary_store: FsStore::new(&primary.root),
             primary,
             fallback: fallback.map(FsStore::new),
             using_fallback: Arc::new(AtomicBool::new(false)),
         }
-    }
-
-    /// Shared flag telling whether segments currently go to the fallback.
-    pub fn fallback_flag(&self) -> Arc<AtomicBool> {
-        self.using_fallback.clone()
     }
 
     fn switch(&self, to_fallback: bool, reason: &str) {
@@ -143,7 +141,27 @@ impl SegmentStore for DestinationStore {
             None => match self.primary_store.create(camera, start) {
                 Ok(f) => {
                     self.switch(false, "");
-                    return Ok(f);
+                    // With a fallback, a failure in the middle of the
+                    // segment moves it there instead of losing its end.
+                    return Ok(match &self.fallback {
+                        Some(fallback) => {
+                            let flag = self.using_fallback.clone();
+                            let (camera_label, destination) =
+                                (self.camera_label.clone(), self.primary_label.clone());
+                            Box::new(crate::rescue::RescuedFile::new(
+                                f,
+                                fallback.clone(),
+                                camera,
+                                start,
+                                Box::new(move |error| {
+                                    if !flag.swap(true, Ordering::Relaxed) {
+                                        tracing::warn!(camera = %camera_label, %destination, %error, "destination unavailable, recording to the local disk meanwhile");
+                                    }
+                                }),
+                            ))
+                        }
+                        None => f,
+                    });
                 }
                 Err(e) => e,
             },
@@ -223,17 +241,16 @@ mod tests {
         let cam = CameraId::new("cam").expect("id");
         let mut store =
             DestinationStore::new(&cam, dest(&missing, false), Some(local.path().to_owned()));
-        let flag = store.fallback_flag();
 
         let f = store.create(&cam, SystemTime::now()).expect("fallback");
         assert!(f.path().starts_with(local.path()));
-        assert!(flag.load(Ordering::Relaxed));
+        assert!(store.using_fallback.load(Ordering::Relaxed));
         f.abandon();
 
         std::fs::create_dir(&missing).expect("share appears");
         let f = store.create(&cam, SystemTime::now()).expect("primary");
         assert!(f.path().starts_with(&missing));
-        assert!(!flag.load(Ordering::Relaxed));
+        assert!(!store.using_fallback.load(Ordering::Relaxed));
         f.abandon();
 
         // Without fallback the error names the destination.
