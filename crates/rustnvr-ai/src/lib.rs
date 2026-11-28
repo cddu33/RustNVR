@@ -2,16 +2,24 @@
 //!
 //! RustNVR ships no model and recognition is disabled by default. A provider
 //! implements [`ObjectDetector`]: the HTTP API of DeepStack / CodeProject.AI
-//! Server, run separately, or (`onnx` feature) a YOLOX ONNX model run in
-//! process by tract ([`onnx`]).
+//! Server, run separately, (`onnx` feature) a YOLOX ONNX model run in
+//! process by ONNX Runtime or tract ([`onnx`]), or (`edgetpu` feature) an
+//! SSD model run on a Google Coral ([`edgetpu`]).
 
+#[cfg(feature = "edgetpu")]
+pub mod edgetpu;
+mod labels;
 pub mod models;
 #[cfg(feature = "onnx")]
 pub mod onnx;
 #[cfg(feature = "onnx")]
 mod ort_engine;
+#[cfg(any(feature = "onnx", feature = "edgetpu"))]
+mod picture;
 #[cfg(feature = "onnx")]
 pub mod plates;
+#[cfg(any(feature = "onnx", feature = "edgetpu"))]
+mod worker;
 
 use rustnvr_core::config::{AiConfig, AiNight, AiProviderConfig};
 use rustnvr_core::{DetectedObject, Secret};
@@ -48,6 +56,12 @@ pub trait ObjectDetector: Send + Sync {
     /// built-in recognition, as reported by the last answer of a server.
     fn device(&self) -> Option<String> {
         None
+    }
+    /// Releases what the provider holds (a Coral can be opened by one user
+    /// only), once the analyses already queued are done; later analyses
+    /// fail. Nothing to do for most providers.
+    fn close(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async {})
     }
 }
 
@@ -156,6 +170,27 @@ impl Analyzer {
                         .to_owned(),
                 );
             }
+            #[cfg(feature = "edgetpu")]
+            Some(AiProviderConfig::Edgetpu { model, device }) => {
+                let started = std::time::Instant::now();
+                let detector = edgetpu::EdgeTpuDetector::load(model, device.as_deref())?;
+                tracing::info!(
+                    model = %model.display(),
+                    device = detector.device(),
+                    input = ?detector.input_size(),
+                    libraries = detector.libraries(),
+                    ms = started.elapsed().as_millis() as u64,
+                    "object recognition model loaded"
+                );
+                Arc::new(edgetpu::SharedEdgeTpu::new(detector)?)
+            }
+            #[cfg(not(feature = "edgetpu"))]
+            Some(AiProviderConfig::Edgetpu { .. }) => {
+                return Err(
+                    "ai.provider edgetpu: this RustNVR was built without the `edgetpu` feature"
+                        .to_owned(),
+                );
+            }
         };
         Ok(Some(Self {
             max_pictures: config.max_pictures.max(1),
@@ -219,6 +254,13 @@ impl Analyzer {
     /// Where the analyses run (`CPU`, `GPU`…), when known.
     pub fn device(&self) -> Option<String> {
         self.detector.device()
+    }
+
+    /// Releases the device of the provider (a Coral) once the analyses
+    /// already queued are done, before another analyzer opens it; this
+    /// analyzer and its clones then fail.
+    pub async fn close(&self) {
+        self.detector.close().await;
     }
 
     /// Objects in `jpeg` that pass the filters, most confident first.
