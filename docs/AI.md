@@ -14,7 +14,7 @@ RustNVR.**
 | Fournisseur | État |
 |---|---|
 | Intégré : modèle YOLOX (ONNX) exécuté par RustNVR (`onnx`) | implémenté ; vérifié sur 32 images réelles (voir ci-dessous) |
-| Intégré sur **Google Coral** (Edge TPU, USB ou PCIe) : modèle SSD exécuté par TensorFlow Lite (`edgetpu`) | implémenté ; chaîne TensorFlow Lite vérifiée sur processeur (voir « Google Coral ») ; à vérifier sur un vrai Coral |
+| Intégré sur **Google Coral** (Edge TPU, USB ou PCIe) : modèle SSD exécuté par TensorFlow Lite (`edgetpu`) | implémenté ; vérifié sur un Coral USB dans un LXC Proxmox (11 ms par image) |
 | API HTTP DeepStack / CodeProject.AI Server (`deepstack_http`) | implémenté ; API vérifiée contre CodeProject.AI Server 2.9.5 (module YOLOv5 6.2, Windows) et un serveur simulé. **CodeProject.AI n'est plus maintenu** : préférez l'IA intégrée ou le Coral |
 
 `deepstack_http` envoie l'image à `POST <url>/v1/vision/detection`
@@ -287,8 +287,9 @@ doit déclarer l'accès USB pour voir un Coral ; à faire dans ce dépôt.
 
 ### Mesures
 
-Avec le Coral : environ 10 ms par image d'après Frigate, à mesurer ici sur
-un vrai Coral. Vérifié sans Coral, avec TensorFlow Lite 2.17.1 compilé par
+Avec un vrai Coral USB, dans un conteneur LXC Proxmox (28/11/2026) :
+**11 ms par image** (bouton Analyser, « Calcul : Coral USB · Edge TPU »),
+voitures reconnues jusqu'à 70 % ; Frigate annonce le même ordre (10 ms). Vérifié sans Coral, avec TensorFlow Lite 2.17.1 compilé par
 `scripts/build-tflite.sh` et le modèle jumeau sans `_edgetpu` sur processeur
 (4 cœurs virtuels) : 150 à 190 ms par image, et les résultats de référence
 de pycoral (portrait de Grace Hopper : personne 0,71 et cravate 0,70 ; perroquet :
