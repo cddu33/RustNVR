@@ -196,9 +196,15 @@ function GpuPanel({ kind, active, device, onUseServer, disabled }: { kind: Kind;
           })}
         </ul>
       )}
+      {kind === 'edgetpu' ? (
+        <p className="text-xs text-muted">
+          {t('Avec le Coral, l’IA ne passe pas par la carte graphique : elle reste libre pour les conversions vidéo (direct H.265 dans un navigateur, relecture, exports), réglage « Convertir sur la carte graphique quand c’est possible » de Paramètres → Réseau. Une puce Intel ou une carte NVIDIA peut aussi faire l’IA à la place du Coral (« Intégrée », réglage « Calcul »), plus lentement mais avec les modèles YOLOX, plus précis.', 'With the Coral, the AI does not use the graphics card: it stays free for video conversions (H.265 live view in a browser, playback, exports), setting « Convert on the graphics card when possible » in Settings → Network. An Intel chip or an NVIDIA card can also run the AI instead of the Coral (« Built-in », « Computing » setting), slower but with the YOLOX models, more accurate.')}
+        </p>
+      ) : (
       <p className="text-xs text-muted">
         {t('La reconnaissance intégrée peut calculer sur une carte NVIDIA (CUDA) ou une puce graphique Intel (OpenVINO), avec la version d’ONNX Runtime qui va avec (install.sh --gpu, ou image Docker « -cuda » / « -openvino ») : réglage « Calcul » de l’IA intégrée. Sinon, elle calcule sur le processeur.', 'The built-in recognition can compute on an NVIDIA card (CUDA) or an Intel graphics chip (OpenVINO), with the matching build of ONNX Runtime (install.sh --gpu, or the « -cuda » / « -openvino » Docker image): « Computing » setting of the built-in AI. Otherwise it computes on the processor.')}
       </p>
+      )}
       {kind === 'http' && serverRunning && device && (
         <p className="text-xs">
           {t('Dernière analyse de CodeProject.AI : ', 'Last CodeProject.AI analysis: ')}
@@ -212,7 +218,7 @@ function GpuPanel({ kind, active, device, onUseServer, disabled }: { kind: Kind;
       {kind === 'http' && !serverRunning && (
         <p className="text-xs text-warn">{t('CodeProject.AI n’est pas encore le fournisseur actif : indiquez l’adresse d’un serveur CodeProject.AI qui fonctionne, puis « Enregistrer et appliquer ».', 'CodeProject.AI is not the running provider yet: enter the address of a working CodeProject.AI server, then « Save and apply ».')}</p>
       )}
-      {kind !== 'http' && (
+      {kind !== 'http' && kind !== 'edgetpu' && (
         <Button size="sm" icon={<Gpu className="size-3.5" />} disabledReason={disabled ? t('Lecture seule', 'Read only') : null} onClick={onUseServer}>
           {t('Passer par CodeProject.AI (non maintenu)', 'Use CodeProject.AI (unmaintained)')}
         </Button>
@@ -628,7 +634,7 @@ export function AiSettings() {
         </label>
       </fieldset>
 
-      {form.kind !== 'edgetpu' && <GpuPanel kind={form.kind} active={v.active} device={v.device} disabled={disabled} onUseServer={() => setForm({ ...form, kind: 'http', url: form.url || 'http://127.0.0.1:32168' })} />}
+      <GpuPanel kind={form.kind} active={v.active} device={v.device} disabled={disabled} onUseServer={() => setForm({ ...form, kind: 'http', url: form.url || 'http://127.0.0.1:32168' })} />
 
       {form.kind === 'onnx' && (
         <div className="space-y-3">
