@@ -268,7 +268,10 @@ doit déclarer l'accès USB pour voir un Coral ; à faire dans ce dépôt.
 ### Vérifier, dépanner
 
 - Paramètres → IA, cadre « Google Coral » : « Bibliothèques absentes » donne
-  la raison (fichier introuvable, version) ; un Coral en « accès refusé »
+  la raison (fichier introuvable, version). Après une mise à jour depuis une
+  version sans le Coral, « libtensorflowlite_c.so not found » : relancez
+  `rustnvr-update` une fois (la première mise à jour s'est faite avec
+  l'ancien script, qui ne copiait pas ces bibliothèques) ; un Coral en « accès refusé »
   n'est pas ouvrable par RustNVR (règle udev, groupe, transmission au
   conteneur) ; aucun Coral : il n'est pas visible du tout (branché ? bus USB
   transmis ?).

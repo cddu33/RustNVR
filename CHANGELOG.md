@@ -16,6 +16,10 @@ précautions) sont sur la page de chaque
   libedgetpu sont livrés dans l'archive Debian / Proxmox et l'image Docker.
   Un Coral débranché est rouvert tout seul une fois rebranché. Proxmox :
   `rustnvr-lxc.sh --coral` le transmet au conteneur. Voir docs/AI.md.
+  **Depuis une version précédente, lancez `rustnvr-update` deux fois** : la
+  première fois, c'est l'ancien script de mise à jour qui tourne, et il ne
+  connaît pas encore les bibliothèques du Coral (Paramètres → IA :
+  « TensorFlow Lite (libtensorflowlite_c.so) not found »).
 - **IA intégrée sur carte graphique** : la reconnaissance YOLOX calcule sur
   une carte NVIDIA (CUDA) ou une puce graphique Intel (OpenVINO), réglage
   « Calcul » de Paramètres → IA (automatique par défaut), le processeur en
