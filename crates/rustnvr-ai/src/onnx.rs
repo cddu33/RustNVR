@@ -14,6 +14,7 @@ use crate::labels::COCO;
 pub(crate) use crate::picture::decode_rgb;
 use crate::{AiError, BoxFuture, ObjectDetector};
 use rustnvr_core::DetectedObject;
+use rustnvr_core::config::Accelerator;
 use std::path::Path;
 use tract_onnx::prelude::*;
 
@@ -29,12 +30,15 @@ type Plan = Arc<TypedRunnableModel>;
 
 /// What runs the model.
 enum Engine {
-    /// ONNX Runtime, with the library it was loaded from and its threads.
-    Ort(
-        std::sync::Mutex<ort::session::Session>,
-        std::path::PathBuf,
-        usize,
-    ),
+    /// ONNX Runtime: the session, the library it was loaded from, its
+    /// threads, where it computes and the devices that did not work.
+    Ort {
+        session: std::sync::Mutex<ort::session::Session>,
+        library: std::path::PathBuf,
+        threads: usize,
+        device: crate::ort_engine::Device,
+        skipped: Vec<(crate::ort_engine::Device, String)>,
+    },
     /// tract, in pure Rust.
     Tract(Plan),
 }
@@ -42,27 +46,49 @@ enum Engine {
 /// A YOLOX ONNX model ready to run.
 pub struct OnnxDetector {
     engine: Engine,
+    /// What was asked: where to compute.
+    accelerator: Accelerator,
     /// Side of the square input, in pixels.
     size: usize,
 }
 
 impl OnnxDetector {
-    /// Loads the model at `path` (a few hundred ms): with ONNX Runtime when
-    /// its library is installed, else (or when it fails) with tract.
+    /// Loads the model at `path` (a few hundred ms) with ONNX Runtime when
+    /// its library is installed, on the graphics card when it has one
+    /// ([`Accelerator::Auto`]), else (or when it fails) with tract.
     pub fn load(path: &Path) -> Result<Self, String> {
-        match crate::ort_engine::load(path) {
-            Ok(Some((session, size, library, threads))) => {
-                return Ok(Self {
-                    engine: Engine::Ort(std::sync::Mutex::new(session), library, threads),
+        Self::load_on(path, Accelerator::Auto)
+    }
+
+    /// Loads the model at `path`, computed where `accelerator` says when
+    /// possible (else on the processor, the reason logged).
+    pub fn load_on(path: &Path, accelerator: Accelerator) -> Result<Self, String> {
+        match crate::ort_engine::load(path, accelerator) {
+            Ok(Some((opened, size))) => {
+                let detector = Self {
+                    engine: Engine::Ort {
+                        session: std::sync::Mutex::new(opened.session),
+                        library: opened.library,
+                        threads: opened.threads,
+                        device: opened.device,
+                        skipped: opened.skipped,
+                    },
+                    accelerator,
                     size,
-                });
+                };
+                if let Some(why) = detector.fallback() {
+                    tracing::warn!(accelerator = ?accelerator, reason = %why, "object recognition: the chosen accelerator is not usable, computing on the processor");
+                }
+                return Ok(detector);
             }
             Ok(None) => {}
             Err(e) => {
                 tracing::warn!(error = %e, "ONNX Runtime not usable: object recognition runs on tract");
             }
         }
-        Self::load_tract(path)
+        let mut detector = Self::load_tract(path)?;
+        detector.accelerator = accelerator;
+        Ok(detector)
     }
 
     /// The model with tract (optimized for the processor).
@@ -89,6 +115,7 @@ impl OnnxDetector {
             .map_err(|e| format!("unsupported model {}: {e}", path.display()))?;
         Ok(Self {
             engine: Engine::Tract(plan),
+            accelerator: Accelerator::Cpu,
             size,
         })
     }
@@ -97,15 +124,55 @@ impl OnnxDetector {
     /// `ONNX Runtime` or `tract`.
     pub fn engine(&self) -> &'static str {
         match self.engine {
-            Engine::Ort(..) => "ONNX Runtime",
+            Engine::Ort { .. } => "ONNX Runtime",
             Engine::Tract(_) => "tract",
+        }
+    }
+
+    /// Where the analyses run, for the interface and the log:
+    /// `GPU NVIDIA · CUDA`, `GPU Intel · OpenVINO`, `CPU · ONNX Runtime`,
+    /// `CPU · tract`; when a graphics card was asked for and is not used,
+    /// said after.
+    pub fn device(&self) -> String {
+        let label = match &self.engine {
+            Engine::Ort { device, .. } => device.label(),
+            Engine::Tract(_) => "CPU · tract".to_owned(),
+        };
+        match (self.accelerator, &self.engine) {
+            (Accelerator::Cuda | Accelerator::Openvino, Engine::Tract(_)) => {
+                format!("{label} (GPU impossible sans ONNX Runtime)")
+            }
+            _ if self.fallback().is_some() => format!("{label} (GPU indisponible)"),
+            _ => label,
+        }
+    }
+
+    /// When a graphics card was asked for (`cuda`, `openvino`) and the
+    /// analyses run on the processor: why.
+    pub fn fallback(&self) -> Option<String> {
+        match (&self.engine, self.accelerator) {
+            (
+                Engine::Ort {
+                    device: crate::ort_engine::Device::Cpu,
+                    skipped,
+                    ..
+                },
+                Accelerator::Cuda | Accelerator::Openvino,
+            ) if !skipped.is_empty() => Some(
+                skipped
+                    .iter()
+                    .map(|(device, why)| format!("{}: {why}", device.label()))
+                    .collect::<Vec<_>>()
+                    .join("; "),
+            ),
+            _ => None,
         }
     }
 
     /// The ONNX Runtime library in use, if any.
     pub fn library(&self) -> Option<&Path> {
         match &self.engine {
-            Engine::Ort(_, library, _) => Some(library),
+            Engine::Ort { library, .. } => Some(library),
             Engine::Tract(_) => None,
         }
     }
@@ -113,7 +180,7 @@ impl OnnxDetector {
     /// Processor threads used for one picture (tract: one).
     pub fn threads(&self) -> usize {
         match &self.engine {
-            Engine::Ort(_, _, threads) => *threads,
+            Engine::Ort { threads, .. } => *threads,
             Engine::Tract(_) => 1,
         }
     }
@@ -128,7 +195,7 @@ impl OnnxDetector {
         let (rgb, width, height) = decode_rgb(jpeg)?;
         let (input, ratio) = letterbox(&rgb, width, height, self.size);
         let out = match &self.engine {
-            Engine::Ort(session, ..) => {
+            Engine::Ort { session, .. } => {
                 let mut session = session.lock().unwrap_or_else(|e| e.into_inner());
                 crate::ort_engine::run(&mut session, input, self.size).map_err(AiError::Provider)?
             }
@@ -184,18 +251,18 @@ impl crate::worker::BlockingDetector for OnnxDetector {
 /// ([`crate::worker`]).
 pub struct SharedOnnx {
     worker: crate::worker::Worker,
-    /// The engine, for [`ObjectDetector::device`].
-    engine: &'static str,
+    /// Where the analyses run, for [`ObjectDetector::device`].
+    device: String,
 }
 
 impl SharedOnnx {
     /// Starts the analysis thread for `detector`; it stops with the last
     /// [`SharedOnnx`].
     pub fn new(detector: OnnxDetector) -> Result<Self, String> {
-        let engine = detector.engine();
+        let device = detector.device();
         Ok(Self {
             worker: crate::worker::Worker::start("ai-onnx", detector)?,
-            engine,
+            device,
         })
     }
 }
@@ -209,10 +276,8 @@ impl ObjectDetector for SharedOnnx {
         self.worker.detect(jpeg)
     }
 
-    /// Always the processor (tract has no GPU support, ONNX Runtime is
-    /// used without one here), with the engine.
     fn device(&self) -> Option<String> {
-        Some(format!("CPU · {}", self.engine))
+        Some(self.device.clone())
     }
 
     fn close(&self) -> BoxFuture<'_, ()> {

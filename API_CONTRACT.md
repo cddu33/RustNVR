@@ -1330,6 +1330,9 @@ l'interface et appliqués sans redémarrage :
   elle filme en vision nocturne (`night` de la caméra) ; les heures servent
   tant que ce n'est pas encore mesuré, et pour le rejeu sur les images
   gardées.
+- Fournisseur `onnx` : `accelerator` facultatif, `auto` (défaut : carte
+  NVIDIA, sinon puce Intel, sinon processeur), `cpu`, `cuda` ou `openvino` ;
+  absent des réglages renvoyés quand il vaut `auto`.
 - `PUT` prend l'objet `settings` (sans `provider` : reconnaissance coupée ;
   `{"type":"deepstack_http","url":"…","api_key_env":"…"}` pour CodeProject.AI ;
   `{"type":"edgetpu","model":"…_edgetpu.tflite","device":"usb"}` pour un
@@ -1347,8 +1350,9 @@ l'interface et appliqués sans redémarrage :
   passe les filtres (confiance, `labels`, objets de la caméra). 400 si aucun
   fournisseur n'est actif.
 - `device` : où les analyses tournent. Pour la reconnaissance intégrée,
-  `CPU · ONNX Runtime` ou `CPU · tract` (le moteur, voir docs/AI.md ; ni l'un
-  ni l'autre n'utilise de carte graphique) ; pour le Coral, `Coral USB · Edge
+  `GPU NVIDIA · CUDA`, `GPU Intel · OpenVINO`, `CPU · ONNX Runtime` ou
+  `CPU · tract` (voir docs/AI.md), suivi de ` (GPU indisponible)` quand une
+  carte était demandée et que le calcul se fait sur le processeur ; pour le Coral, `Coral USB · Edge
   TPU`, `Coral PCIe · Edge TPU` ou `CPU · TensorFlow Lite` ; pour CodeProject.AI, le
   champ `inferenceDevice` de sa dernière réponse (`CPU`, `GPU`…), `null` avant
   la première analyse ou avec DeepStack, qui ne le donne pas.

@@ -68,6 +68,20 @@ RUN --mount=type=cache,target=/work,id=rustnvr-tflite-$TARGETARCH \
     RUSTNVR_TFLITE_WORK=/work bash /src/scripts/build-tflite.sh "$ARCH" /coral; \
     bash /src/scripts/fetch-libedgetpu.sh "$ARCH" /coral
 
+# --- ONNX Runtime -------------------------------------------------------------
+# The built-in recognition 2 to 4 times faster than tract. ORT_VARIANT: cpu
+# (default), openvino (Intel graphics chip, amd64) or cuda (NVIDIA card,
+# amd64, ≈ 2 GB of NVIDIA libraries): the images « -openvino » and « -cuda ».
+FROM --platform=$BUILDPLATFORM debian:bookworm AS ort
+ARG TARGETARCH
+ARG ORT_VARIANT=cpu
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl python3 \
+    && rm -rf /var/lib/apt/lists/*
+COPY scripts/fetch-onnxruntime.sh /src/scripts/
+RUN ARCH=x86_64; [ "$TARGETARCH" = arm64 ] && ARCH=aarch64; \
+    bash /src/scripts/fetch-onnxruntime.sh "$ARCH" /ort "$ORT_VARIANT"
+
 # --- Final image -------------------------------------------------------------
 FROM debian:trixie-slim
 # FFmpeg: snapshots, motion detection, H.264 conversions, exports.
@@ -76,10 +90,15 @@ FROM debian:trixie-slim
 # Intel iHD (Broadwell and newer; its free build cannot encode H.264 before
 # Ice Lake), Intel i965 (up to Coffee Lake, H.264 encoding included), AMD.
 # The Intel drivers exist for amd64 only.
-# libusb: the Google Coral USB (libedgetpu).
+# libusb: the Google Coral USB (libedgetpu). OpenVINO image: the compute
+# driver of the Intel graphics chips (OpenCL).
 ARG TARGETARCH
+ARG ORT_VARIANT=cpu
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ffmpeg ca-certificates tzdata pci.ids mesa-va-drivers libusb-1.0-0 \
+    && if [ "$ORT_VARIANT" = openvino ]; then \
+         apt-get install -y --no-install-recommends ocl-icd-libopencl1 intel-opencl-icd; \
+       fi \
     && if [ "$TARGETARCH" = amd64 ]; then \
          apt-get install -y --no-install-recommends intel-media-va-driver i965-va-driver; \
        fi \
@@ -91,6 +110,7 @@ RUN groupadd --gid 1000 rustnvr \
     && chown rustnvr:rustnvr /config /data
 COPY --from=build /usr/local/bin/rustnvr /usr/local/bin/rustnvr
 COPY --from=coral /coral/libtensorflowlite_c.so /coral/libedgetpu.so.1 /usr/local/lib/rustnvr/
+COPY --from=ort /ort/ /usr/local/lib/rustnvr/
 COPY --from=coral /coral/LICENSE-tensorflow /coral/ThirdPartyNotices-tensorflow-lite.txt /coral/LICENSE-libedgetpu /usr/share/doc/rustnvr/
 COPY --from=web /src/web/dist /usr/share/rustnvr/web
 COPY docker/config.toml /usr/share/rustnvr/config.toml
@@ -98,6 +118,8 @@ COPY docker/config.toml /usr/share/rustnvr/config.toml
 COPY LICENSE LICENSE-libopus licenses/LICENSE-MIT licenses/LICENSE-APACHE /usr/share/doc/rustnvr/
 COPY --chmod=0755 docker/entrypoint.sh /usr/local/bin/rustnvr-entrypoint
 
+# NVIDIA (`gpus: all`, nvidia-container-toolkit): computing and NVENC.
+ENV NVIDIA_DRIVER_CAPABILITIES=compute,video,utility
 USER rustnvr
 WORKDIR /data
 # /config: config.toml and the settings made in the interface (*.ui.toml,

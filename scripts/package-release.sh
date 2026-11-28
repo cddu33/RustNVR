@@ -56,6 +56,8 @@ install -m 0644 packaging/udev/60-rustnvr-coral.rules "$DIR/"
 cp -r web/dist "$DIR/share/web"
 install -m 0644 packaging/systemd/rustnvr.service packaging/systemd/rustnvr-update.path packaging/systemd/rustnvr-update.service config.example.toml LICENSE licenses/LICENSE-MIT licenses/LICENSE-APACHE LICENSE-libopus "$DIR/"
 install -m 0755 packaging/install.sh "$DIR/install.sh"
+# For install.sh --gpu: the graphics card builds of ONNX Runtime.
+install -m 0755 scripts/fetch-onnxruntime.sh "$DIR/fetch-onnxruntime.sh"
 
 mkdir -p "$OUT"
 tar -C "$STAGE" --owner=0 --group=0 --numeric-owner -czf "$OUT/$NAME.tar.gz" "$NAME"

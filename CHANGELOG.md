@@ -16,6 +16,14 @@ précautions) sont sur la page de chaque
   libedgetpu sont livrés dans l'archive Debian / Proxmox et l'image Docker.
   Un Coral débranché est rouvert tout seul une fois rebranché. Proxmox :
   `rustnvr-lxc.sh --coral` le transmet au conteneur. Voir docs/AI.md.
+- **IA intégrée sur carte graphique** : la reconnaissance YOLOX calcule sur
+  une carte NVIDIA (CUDA) ou une puce graphique Intel (OpenVINO), réglage
+  « Calcul » de Paramètres → IA (automatique par défaut), le processeur en
+  secours. La version d'ONNX Runtime de la carte s'installe avec
+  `rustnvr-update --gpu openvino` ou `--gpu cuda` (gardée par les mises à
+  jour), `rustnvr-lxc.sh --ai-gpu …`, ou les images Docker `-openvino` et
+  `-cuda`. L'image Docker habituelle contient maintenant ONNX Runtime (2 à 4
+  fois plus rapide que tract).
 
 ## 2026.11.11 (2026-11-28)
 

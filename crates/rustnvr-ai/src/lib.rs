@@ -150,13 +150,14 @@ impl Analyzer {
                 )?)
             }
             #[cfg(feature = "onnx")]
-            Some(AiProviderConfig::Onnx { model }) => {
+            Some(AiProviderConfig::Onnx { model, accelerator }) => {
                 let started = std::time::Instant::now();
-                let detector = onnx::OnnxDetector::load(model)?;
+                let detector = onnx::OnnxDetector::load_on(model, *accelerator)?;
                 tracing::info!(
                     model = %model.display(),
                     input = detector.input_size(),
                     engine = detector.engine(),
+                    device = %detector.device(),
                     threads = detector.threads(),
                     library = detector.library().map(|p| p.display().to_string()),
                     ms = started.elapsed().as_millis() as u64,

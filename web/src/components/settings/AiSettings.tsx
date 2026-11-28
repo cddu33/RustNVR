@@ -18,10 +18,13 @@ import { AiReplay } from './AiReplay'
 const inputCls = 'mt-1 h-9 w-full rounded-md border border-line bg-bg-2 px-3 text-sm text-fg outline-none focus:border-accent disabled:opacity-60'
 
 type Kind = 'none' | 'onnx' | 'edgetpu' | 'http'
+type Accelerator = 'auto' | 'cpu' | 'cuda' | 'openvino'
 
 interface Form {
   kind: Kind
   model: string
+  /** Where the built-in recognition computes. */
+  accelerator: Accelerator
   /** Model and device of the Coral (kept apart from the ONNX model). */
   coralModel: string
   coralDevice: string
@@ -53,6 +56,7 @@ function toForm(s: Settings): Form {
   return {
     kind: !p ? 'none' : p.type === 'onnx' ? 'onnx' : p.type === 'edgetpu' ? 'edgetpu' : 'http',
     model: p?.type === 'onnx' ? p.model : '',
+    accelerator: p?.type === 'onnx' ? (p.accelerator ?? 'auto') : 'auto',
     coralModel: p?.type === 'edgetpu' ? p.model : '',
     coralDevice: p?.type === 'edgetpu' ? (p.device ?? '') : '',
     url: p?.type === 'deepstack_http' ? p.url : '',
@@ -87,7 +91,7 @@ function toSettings(f: Form): Settings {
     known_plates: f.knownPlates.map((k) => ({ plate: k.plate.trim(), name: k.name.trim() })),
     night: f.night ? { min_score: f.nightScore, when: f.nightVision ? ('night_vision' as const) : ('hours' as const), from: f.nightFrom, to: f.nightTo } : null,
   }
-  if (f.kind === 'onnx') return { ...base, provider: { type: 'onnx', model: f.model.trim() } }
+  if (f.kind === 'onnx') return { ...base, provider: { type: 'onnx', model: f.model.trim(), ...(f.accelerator !== 'auto' ? { accelerator: f.accelerator } : {}) } }
   if (f.kind === 'edgetpu') return { ...base, provider: { type: 'edgetpu', model: f.coralModel.trim(), ...(f.coralDevice ? { device: f.coralDevice } : {}) } }
   if (f.kind === 'http') return { ...base, provider: { type: 'deepstack_http', url: f.url.trim(), ...(f.apiKeyEnv.trim() ? { api_key_env: f.apiKeyEnv.trim() } : {}) } }
   return base
@@ -160,7 +164,7 @@ function GpuPanel({ kind, active, device, onUseServer, disabled }: { kind: Kind;
   const usable = gpus.some((g) => g.status === 'usable')
   // `device` is that of the provider running, not of the one chosen in the form.
   const serverRunning = active === 'deepstack_http'
-  const onGpu = serverRunning && device != null && /gpu|cuda|directml|openvino|rocm/i.test(device)
+  const onGpu = (serverRunning || active === 'onnx') && device != null && /gpu|cuda|directml|openvino|rocm/i.test(device) && !/indisponible|impossible/i.test(device)
   return (
     <div className="max-w-2xl space-y-3 rounded-md border border-line p-4 text-sm">
       <div className="flex flex-wrap items-center gap-2">
@@ -193,7 +197,7 @@ function GpuPanel({ kind, active, device, onUseServer, disabled }: { kind: Kind;
         </ul>
       )}
       <p className="text-xs text-muted">
-        {t('La reconnaissance intégrée calcule toujours sur le processeur (un cœur par image). Pour l’IA sur GPU, faites tourner CodeProject.AI avec accès à la carte (image « cuda » pour NVIDIA), puis choisissez-le comme fournisseur : RustNVR indique ensuite où chaque analyse a été faite.', 'The built-in recognition always computes on the processor (one core per picture). For AI on a GPU, run CodeProject.AI with access to the card (« cuda » image for NVIDIA), then choose it as provider: RustNVR then shows where each analysis ran.')}
+        {t('La reconnaissance intégrée peut calculer sur une carte NVIDIA (CUDA) ou une puce graphique Intel (OpenVINO), avec la version d’ONNX Runtime qui va avec (install.sh --gpu, ou image Docker « -cuda » / « -openvino ») : réglage « Calcul » de l’IA intégrée. Sinon, elle calcule sur le processeur.', 'The built-in recognition can compute on an NVIDIA card (CUDA) or an Intel graphics chip (OpenVINO), with the matching build of ONNX Runtime (install.sh --gpu, or the « -cuda » / « -openvino » Docker image): « Computing » setting of the built-in AI. Otherwise it computes on the processor.')}
       </p>
       {kind === 'http' && serverRunning && device && (
         <p className="text-xs">
@@ -210,7 +214,7 @@ function GpuPanel({ kind, active, device, onUseServer, disabled }: { kind: Kind;
       )}
       {kind !== 'http' && (
         <Button size="sm" icon={<Gpu className="size-3.5" />} disabledReason={disabled ? t('Lecture seule', 'Read only') : null} onClick={onUseServer}>
-          {t('Passer l’IA par le GPU (CodeProject.AI)', 'Run the AI on the GPU (CodeProject.AI)')}
+          {t('Passer par CodeProject.AI (non maintenu)', 'Use CodeProject.AI (unmaintained)')}
         </Button>
       )}
       {kind !== 'http' && !usable && gpus.length > 0 && (
@@ -640,6 +644,18 @@ export function AiSettings() {
             <input className={inputCls} value={form.model} disabled={disabled} placeholder={v.models[0]?.path ?? '/var/lib/rustnvr/models/yolox_nano.onnx'} onChange={(e) => set('model', e.target.value)} />
             <span className="mt-1 block text-xs text-muted">
               {t('Rempli par « Télécharger » ci-dessus, ou le chemin d’un autre modèle YOLOX au format ONNX (yolox_tiny…, licence Apache-2.0) : voir docs/AI.md.', 'Filled in by « Download » above, or the path of another YOLOX model in ONNX format (yolox_tiny…, Apache-2.0 licence): see docs/AI.md.')}
+            </span>
+          </label>
+          <label className="block max-w-xl text-sm">
+            {t('Calcul', 'Computing')}
+            <select className={`${inputCls} sm:w-80`} value={form.accelerator} disabled={disabled} onChange={(e) => set('accelerator', e.target.value as Accelerator)}>
+              <option value="auto">{t('Automatique : carte graphique si possible', 'Automatic: graphics card when possible')}</option>
+              <option value="cpu">{t('Processeur', 'Processor')}</option>
+              <option value="cuda">{t('Carte NVIDIA (CUDA)', 'NVIDIA card (CUDA)')}</option>
+              <option value="openvino">{t('Puce graphique Intel (OpenVINO)', 'Intel graphics chip (OpenVINO)')}</option>
+            </select>
+            <span className="mt-1 block text-xs text-muted">
+              {t('La carte graphique demande la version d’ONNX Runtime qui va avec : install.sh --gpu openvino ou --gpu cuda, ou l’image Docker « -openvino » / « -cuda » (docs/AI.md). Sans elle, ou si la carte ne répond pas, le calcul se fait sur le processeur ; « Calcul » en haut dit où.', 'The graphics card needs the matching build of ONNX Runtime: install.sh --gpu openvino or --gpu cuda, or the « -openvino » / « -cuda » Docker image (docs/AI.md). Without it, or if the card does not answer, computing happens on the processor; « Computing » at the top says where.')}
             </span>
           </label>
         </div>

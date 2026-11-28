@@ -87,6 +87,7 @@ pub(crate) const COCO: [&str; 80] = [
 /// Identifier of each of the 80 [`COCO`] classes in the 91-class numbering
 /// of the original COCO annotations (with gaps: 11, 25, 28…), which the SSD
 /// models of the Coral use (`coco_labels.txt` of google-coral/test_data).
+#[cfg(feature = "edgetpu")]
 pub(crate) const COCO91_IDS: [u8; 80] = [
     0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 26, 27,
     30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54,
@@ -95,6 +96,7 @@ pub(crate) const COCO91_IDS: [u8; 80] = [
 ];
 
 /// Name of the COCO-91 class `id`; `None` for the ids no class uses.
+#[cfg(feature = "edgetpu")]
 pub(crate) fn coco91(id: usize) -> Option<&'static str> {
     COCO91_IDS
         .iter()
@@ -102,7 +104,7 @@ pub(crate) fn coco91(id: usize) -> Option<&'static str> {
         .map(|index| COCO[index])
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "edgetpu"))]
 mod tests {
     use super::*;
 

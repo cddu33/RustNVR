@@ -74,6 +74,9 @@ RustNVR :
   --version vX.Y.Z       une version donnée (défaut : la dernière)
   --gpu                  donne la carte Intel/AMD (/dev/dri) pour les conversions H.264
   --gpu-device CHEMIN    une autre carte que /dev/dri/renderD128 (implique --gpu)
+  --ai-gpu openvino|cuda reconnaissance d'objets sur la carte graphique : Intel
+                         (openvino, implique --gpu) ou NVIDIA (cuda : pilote
+                         NVIDIA à installer dans le conteneur, voir docs/AI.md)
   --coral                donne le Google Coral (USB ou PCIe) pour la reconnaissance
                          d'objets : règle udev sur l'hôte, /dev/bus/usb ou /dev/apex_0
   --recordings DOSSIER   un dossier de l'hôte pour les enregistrements (point
@@ -118,7 +121,7 @@ APP_DEFAULTS=$CS_DIR/defaults/rustnvr.vars
 : "${var_mtu:=}" "${var_searchdomain:=}" "${var_ns:=}" "${var_mac:=}" "${var_vlan:=}"
 : "${var_tags:=rustnvr}" "${var_ssh:=no}" "${var_ssh_authorized_key:=}"
 : "${var_nesting:=1}" "${var_keyctl:=0}" "${var_fuse:=no}" "${var_tun:=no}" "${var_mknod:=0}"
-: "${var_mount_fs:=}" "${var_gpu:=no}" "${var_gpu_device:=/dev/dri/renderD128}" "${var_coral:=no}"
+: "${var_mount_fs:=}" "${var_gpu:=no}" "${var_gpu_device:=/dev/dri/renderD128}" "${var_coral:=no}" "${var_ai_gpu:=cpu}"
 : "${var_protection:=no}" "${var_cmode:=}" "${var_timezone:=}"
 : "${var_apt_cacher:=no}" "${var_apt_cacher_ip:=}"
 : "${var_http_proxy:=}" "${var_http_no_proxy:=}" "${var_inherit_host_ca:=no}"
@@ -137,7 +140,7 @@ KNOWN_VARS=(var_hostname var_cpu var_ram var_swap var_disk var_unprivileged var_
     var_container_storage var_template_storage var_version var_brg var_net var_gateway
     var_ipv6_method var_ipv6_gateway var_mtu var_searchdomain var_ns var_vlan var_tags
     var_ssh var_ssh_authorized_key var_nesting var_keyctl var_fuse var_tun var_mknod
-    var_mount_fs var_gpu var_gpu_device var_coral var_protection var_cmode var_timezone var_apt_cacher
+    var_mount_fs var_gpu var_gpu_device var_coral var_ai_gpu var_protection var_cmode var_timezone var_apt_cacher
     var_apt_cacher_ip var_http_proxy var_http_no_proxy var_inherit_host_ca var_post_install
     var_verbose var_rustnvr_port var_rustnvr_version var_recordings var_smb var_smb_user
     var_smb_domain)
@@ -200,6 +203,7 @@ while [ $# -gt 0 ]; do
         --gpu) var_gpu=yes; shift ;;
         --gpu-device) var_gpu=yes; var_gpu_device=${2:?}; shift 2 ;;
         --coral) var_coral=yes; shift ;;
+        --ai-gpu) var_ai_gpu=${2:?}; shift 2 ;;
         --recordings) var_recordings=${2:?}; shift 2 ;;
         --smb) var_smb=${2:?}; shift 2 ;;
         --smb-user) var_smb_user=${2:?}; shift 2 ;;
@@ -338,6 +342,11 @@ check_settings() {
     local f
     for f in "${SSH_KEY_FILES[@]}"; do [ -f "$f" ] || p+=("--ssh-key : fichier introuvable : $f"); done
     valid_number "$var_rustnvr_port" 1 65535 || p+=("--port : de 1 à 65535")
+    case "$var_ai_gpu" in
+        cpu | cuda) ;;
+        openvino) var_gpu=yes ;;
+        *) p+=("--ai-gpu : openvino ou cuda") ;;
+    esac
     if is_yes "$var_gpu" && [ ! -e "$var_gpu_device" ]; then
         p+=("--gpu : pas de $var_gpu_device sur l'hôte")
     fi
@@ -798,6 +807,7 @@ RustNVR : port $var_rustnvr_port, ${var_rustnvr_version:-dernière version}, dep
   Compte admin : $([ -n "$PASSWORD" ] && echo "mot de passe choisi" || echo "mot de passe tiré au hasard")
   Carte graphique : $gpu
   Google Coral : $(is_yes "$var_coral" && echo "transmis (règle udev sur l'hôte)" || echo non)
+  IA sur carte graphique : $(case "$var_ai_gpu" in openvino) echo "Intel (OpenVINO)" ;; cuda) echo "NVIDIA (CUDA, pilote à installer dans le conteneur)" ;; *) echo non ;; esac)
   Enregistrements : $rec
 Fin : ${var_post_install:-aucun script} ; détails : $var_verbose
 EOF
@@ -1189,6 +1199,7 @@ fi
 # --- RustNVR ------------------------------------------------------------------
 say "Installation de RustNVR"
 ARGS=(--port "$var_rustnvr_port")
+[ "$var_ai_gpu" = cpu ] || ARGS+=(--gpu "$var_ai_gpu")
 if [ -n "$ARCHIVE" ]; then
     # A local archive: copied into the container, its own install.sh used.
     NAME=$(basename "$ARCHIVE")

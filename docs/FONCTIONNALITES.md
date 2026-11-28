@@ -130,6 +130,12 @@ résumé est dans le [README](../README.fr.md) ; les limites connues aussi.
   ([AI.md](AI.md#google-coral-edgetpu--lia-sur-edge-tpu-sans-autre-programme)).
   Chaîne TensorFlow Lite vérifiée sur processeur ; ⚠ pas encore sur un vrai
   Coral.
+- IA intégrée sur **carte graphique** : NVIDIA (CUDA 13, ONNX Runtime GPU)
+  ou Intel (OpenVINO), le processeur en secours, réglage « Calcul »
+  (automatique par défaut) ; `rustnvr-update --gpu openvino|cuda`, images
+  Docker `-openvino` / `-cuda` ([AI.md](AI.md#carte-graphique-gpu)).
+  OpenVINO vérifié sur processeur (mêmes détections) ; ⚠ pas encore sur une
+  vraie carte graphique.
 - Lecture des plaques d'immatriculation (facultative, deux petits modèles
   MIT à télécharger) : sur une image du flux principal, la plaque de chaque
   véhicule reconnu va dans l'événement, l'API, MQTT et les webhooks

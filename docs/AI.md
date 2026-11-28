@@ -38,8 +38,11 @@ ONNX, avec l'un de ces deux moteurs :
   la compilation. **2 à 4 fois plus rapide** que tract sur le même processeur,
   avec les mêmes détections (voir « Mesures »).
 - **tract** (pur Rust : ni Python, ni DLL), le moteur de secours : sans la
-  bibliothèque (image Docker pour l'instant), si elle ne se charge pas (le
-  journal dit pourquoi), ou avec `RUSTNVR_ORT_LIB=off`.
+  bibliothèque, si elle ne se charge pas (le journal dit pourquoi), ou avec
+  `RUSTNVR_ORT_LIB=off`.
+
+Sur une carte graphique NVIDIA ou Intel : voir « Carte graphique (GPU) »
+plus bas.
 
 Ordre de recherche de la bibliothèque : `RUSTNVR_ORT_LIB` (un chemin, ou
 `off`), `../lib/rustnvr/libonnxruntime.so` à côté du programme,
@@ -444,22 +447,133 @@ parking : « rien » devient quatre voitures), noms de fichiers piégés refusé
 
 ## Carte graphique (GPU)
 
-La reconnaissance intégrée calcule **toujours sur le processeur** : tract
-n'utilise pas de carte graphique, et ONNX Runtime est livré sans (il prend
-alors tous les cœurs pour une image). Essai du 22/11 sur la puce Intel HD 530
-d'un i5-6500 avec OpenVINO : YOLOX-m en 151 ms au lieu de 343 ms sur le
-processeur ; pas encore proposé (bibliothèques OpenVINO de 200 Mo de plus).
+La reconnaissance intégrée (`onnx`) peut calculer sur une **carte NVIDIA**
+(CUDA) ou une **puce graphique Intel** (OpenVINO : iGPU d'un Core ou d'un
+N100, Arc), avec les mêmes modèles YOLOX : ONNX Runtime y envoie le calcul
+par son « execution provider ». Essai du 22/11 sur la puce Intel HD 530 d'un
+i5-6500 avec OpenVINO : YOLOX-m en 151 ms au lieu de 343 ms sur le
+processeur, qui reste libre.
+
+Réglage : Paramètres → IA → Intégrée → **Calcul** (`accelerator` du
+fournisseur) :
+
+```toml
+[ai]
+provider = { type = "onnx", model = "/var/lib/rustnvr/models/yolox_m.onnx", accelerator = "auto" }
+```
+
+| `accelerator` | Où |
+|---|---|
+| `auto` (défaut) | carte NVIDIA, sinon puce Intel, sinon processeur : ce que la version d'ONNX Runtime installée et la machine permettent |
+| `cpu` | le processeur |
+| `cuda` | carte NVIDIA, sinon processeur (« Calcul : CPU · ONNX Runtime (GPU indisponible) » et la raison dans le journal) |
+| `openvino` | puce Intel (`RUSTNVR_OPENVINO_DEVICE` : `GPU` par défaut, `GPU.1`, `NPU`, `CPU`), sinon processeur |
+
+« Calcul : GPU NVIDIA · CUDA » ou « GPU Intel · OpenVINO » en haut de
+Paramètres → IA, et le journal au démarrage (`object recognition model
+loaded … device=GPU Intel · OpenVINO`), disent où les analyses tournent. Si
+la carte ne répond pas, RustNVR calcule sur le processeur, sans s'arrêter.
+OpenVINO garde les modèles compilés pour la puce dans
+`<dossier du modèle>/openvino-cache` (sinon quelques secondes de compilation
+à chaque démarrage). La lecture des plaques reste sur le processeur.
+
+**Il faut la version d'ONNX Runtime de la carte** (une seule par
+installation, à la place de celle du processeur ; x86-64 seulement) :
+
+| Version | Contenu | Taille | Sur la machine |
+|---|---|---|---|
+| `cpu` (défaut, archive) | ONNX Runtime 1.32.0 de Microsoft | 34 Mo | rien |
+| `openvino` | ONNX Runtime 1.24.1 d'Intel (paquet `onnxruntime-openvino`) avec OpenVINO 2025.4 et ses greffons CPU, GPU, NPU | 160 Mo | le pilote de calcul Intel (`intel-opencl-icd`), `/dev/dri` |
+| `cuda` | ONNX Runtime 1.32.0 GPU de Microsoft et les bibliothèques NVIDIA qu'il demande : CUDA 13 (runtime, cuBLAS, cuFFT, cuRAND, NVRTC) et cuDNN 9, tirées des paquets PyPI de NVIDIA (licences NVIDIA dans `cuda/`) | 1,3 Go téléchargés, 2,2 Go installés | le pilote NVIDIA **580 ou plus récent**, une carte **Turing ou plus récente** (GTX 16xx, RTX 20xx et suivantes : CUDA 13 ne prend plus les Maxwell, Pascal, Volta) |
+
+Toutes viennent de PyPI, empreintes SHA-256 fixées dans
+`scripts/fetch-onnxruntime.sh`.
+
+### Installer selon le cas
+
+**Debian, Ubuntu (archive)** :
+
+```sh
+rustnvr-update --gpu openvino     # ou --gpu cuda ; --gpu cpu pour revenir
+```
+
+(`install.sh --gpu …` à la première installation.) Le choix est gardé par
+les mises à jour suivantes, qui ne retéléchargent que si la version change.
+`--gpu openvino` installe aussi `intel-opencl-icd`. Pour NVIDIA, le pilote
+s'installe à part (paquet `nvidia-driver` 580+ ou celui de NVIDIA) ;
+`nvidia-smi` doit voir la carte.
+
+**Proxmox (conteneur LXC)** :
+- Intel : `rustnvr-lxc.sh --gpu --ai-gpu openvino` (transmet `/dev/dri` avec
+  le groupe `render` et installe la version OpenVINO). Conteneur existant :
+  transmettre `/dev/dri/renderD128` (Ressources → Ajouter → Passthrough de
+  périphérique, GID du groupe `render` du conteneur), puis
+  `rustnvr-update --gpu openvino` dans le conteneur.
+- NVIDIA : le pilote est installé **sur l'hôte**, et la **même version** de
+  sa partie utilisateur dans le conteneur
+  (`./NVIDIA-Linux-x86_64-<version>.run --no-kernel-modules`), puis les
+  périphériques transmis au conteneur, dans `/etc/pve/lxc/<ctid>.conf` :
+
+  ```
+  lxc.cgroup2.devices.allow: c 195:* rwm
+  lxc.cgroup2.devices.allow: c 508:* rwm
+  lxc.mount.entry: /dev/nvidia0 dev/nvidia0 none bind,optional,create=file
+  lxc.mount.entry: /dev/nvidiactl dev/nvidiactl none bind,optional,create=file
+  lxc.mount.entry: /dev/nvidia-uvm dev/nvidia-uvm none bind,optional,create=file
+  lxc.mount.entry: /dev/nvidia-uvm-tools dev/nvidia-uvm-tools none bind,optional,create=file
+  ```
+
+  (le numéro de `nvidia-uvm`, ici 508, varie : `ls -l /dev/nvidia-uvm` sur
+  l'hôte), puis `rustnvr-update --gpu cuda` dans le conteneur
+  (`rustnvr-lxc.sh --ai-gpu cuda` le fait à la création ; le pilote et les
+  périphériques restent à faire).
+
+**Docker** : images `ghcr.io/guiyomee/rustnvr:latest-openvino` et
+`:latest-cuda` (amd64), au lieu de `:latest` :
+
+```yaml
+    image: ghcr.io/guiyomee/rustnvr:latest-openvino
+    devices:
+      - /dev/dri:/dev/dri
+    group_add:
+      - "992"            # groupe render de l'hôte : stat -c %g /dev/dri/renderD128
+```
+
+```yaml
+    image: ghcr.io/guiyomee/rustnvr:latest-cuda
+    gpus: all            # nvidia-container-toolkit sur l'hôte
+```
+
+(L'image `:latest` contient désormais aussi ONNX Runtime pour le processeur,
+2 à 4 fois plus rapide que tract.)
+
+**Home Assistant OS** : pas de carte NVIDIA possible (pas de runtime NVIDIA
+pour les apps).
+
+### Vérifié, et ce qui reste à vérifier
+
+Vérifié ici, sans carte graphique : chaque version d'ONNX Runtime
+téléchargée et réduite par `scripts/fetch-onnxruntime.sh`, chargée par
+RustNVR ; OpenVINO sur son périphérique `CPU` donne exactement les mêmes
+détections que le processeur (6 images) ; sans puce Intel (« Device GPU is
+not available ») ou sans pilote NVIDIA (« libcuda.so.1: cannot open shared
+object file », toutes les autres bibliothèques NVIDIA trouvées), le calcul
+passe au processeur avec la raison ; `install.sh --gpu` installe, garde et
+retire chaque version. ⚠ Pas encore essayé sur une vraie puce Intel ni une
+vraie carte NVIDIA.
+
+### Les analyses, une à la fois
+
 Les images sont analysées **une à la fois**, sur un seul fil : quand
 plusieurs caméras bougent ensemble, leurs images attendent leur tour. C'est ce
 qui garde la mémoire au niveau du modèle (YOLOX-l : 474 Mio contre 617 Mio
 avec trois analyses en parallèle ; YOLOX-s : 130 Mio). Si les analyses
 prennent trop de retard (plus de 16 images en attente, message « picture
-skipped » dans le journal), prenez un modèle plus léger.
-Pour l'IA sur GPU, RustNVR passe par **CodeProject.AI** (fournisseur
-« CodeProject.AI / DeepStack ») installé avec accès à la carte, par exemple
-son image `cuda` pour une carte NVIDIA. Le module de détection de
-CodeProject.AI doit lui-même utiliser la carte : c'est un réglage de
-CodeProject.AI.
+skipped » dans le journal), prenez un modèle plus léger, ou la carte
+graphique. CodeProject.AI (fournisseur « CodeProject.AI / DeepStack ») reste
+possible pour qui l'a déjà, mais n'est plus maintenu.
+
+### Cartes graphiques vues par RustNVR
 
 Paramètres → Intelligence artificielle → **Cartes graphiques** liste les
 cartes que voit RustNVR, avec leur état :
@@ -474,13 +588,13 @@ cartes que voit RustNVR, avec leur état :
 Dans une machine virtuelle, RustNVR ne voit la carte de l'hôte que si elle a
 été transmise à la VM ; sinon la liste ne montre que la carte virtuelle.
 
-Le bouton « Passer l'IA par le GPU (CodeProject.AI) » choisit ce fournisseur ;
-après chaque analyse, RustNVR affiche **où elle a tourné** (« Calcul : GPU »),
-d'après le champ `inferenceDevice` des réponses de CodeProject.AI.
+Avec CodeProject.AI, RustNVR affiche après chaque analyse **où elle a
+tourné**, d'après le champ `inferenceDevice` de ses réponses.
 
 La barre du haut affiche **GPU x %** quand une carte capable de calculer est
 présente : l'occupation de **toute la carte**, tous programmes confondus
-(CodeProject.AI compris), sur les 2 dernières secondes. Mesure : temps hors
+(la reconnaissance de RustNVR, FFmpeg, CodeProject.AI), sur les 2 dernières
+secondes. Mesure : temps hors
 veille (RC6) pour Intel, `gpu_busy_percent` pour AMD ; inconnue (« — ») pour
 NVIDIA.
 
