@@ -58,6 +58,7 @@ install -m 0644 packaging/systemd/rustnvr.service packaging/systemd/rustnvr-upda
 install -m 0755 packaging/install.sh "$DIR/install.sh"
 # For install.sh --gpu: the graphics card builds of ONNX Runtime.
 install -m 0755 scripts/fetch-onnxruntime.sh "$DIR/fetch-onnxruntime.sh"
+install -m 0755 scripts/fetch-intel-compute.sh "$DIR/fetch-intel-compute.sh"
 
 mkdir -p "$OUT"
 tar -C "$STAGE" --owner=0 --group=0 --numeric-owner -czf "$OUT/$NAME.tar.gz" "$NAME"

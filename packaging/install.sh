@@ -283,10 +283,19 @@ else
     if [ "$ROOT" = / ]; then
         case "$GPU" in
             openvino)
-                # The compute driver of the Intel graphics chip (OpenCL).
-                if command -v apt-get >/dev/null && ! ldconfig -p 2>/dev/null | grep -q 'libOpenCL\.so\.1'; then
-                    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends ocl-icd-libopencl1 intel-opencl-icd >/dev/null \
-                        || warn "pilote de calcul Intel non installé (apt install intel-opencl-icd) : l'IA restera sur le processeur"
+                # The compute driver of the Intel graphics chip (OpenCL): the
+                # system's (Ubuntu), else Intel's packages (Debian 13 has
+                # none), with fetch-intel-compute.sh.
+                if command -v apt-get >/dev/null && ! dpkg -s intel-opencl-icd >/dev/null 2>&1; then
+                    if ! DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends ocl-icd-libopencl1 intel-opencl-icd >/dev/null 2>&1; then
+                        say "Pilote de calcul Intel (paquets d'Intel)"
+                        if [ -f "$SRC/fetch-intel-compute.sh" ] && bash "$SRC/fetch-intel-compute.sh" "$WORK/intel" >/dev/null; then
+                            DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends ocl-icd-libopencl1 "$WORK"/intel/*.deb >/dev/null \
+                                || warn "pilote de calcul Intel non installé : l'IA restera sur le processeur"
+                        else
+                            warn "pilote de calcul Intel introuvable : l'IA restera sur le processeur"
+                        fi
+                    fi
                 fi
                 [ -e /dev/dri ] || warn "pas de /dev/dri : la puce graphique Intel n'est pas visible ici (conteneur : la transmettre)"
                 ;;
