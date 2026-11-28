@@ -128,8 +128,8 @@ résumé est dans le [README](../README.fr.md) ; les limites connues aussi.
   libedgetpu, livrés dans l'archive et l'image Docker ; Coral rouvert seul
   après un débranchement ; Proxmox : `rustnvr-lxc.sh --coral`
   ([AI.md](AI.md#google-coral-edgetpu--lia-sur-edge-tpu-sans-autre-programme)).
-  Chaîne TensorFlow Lite vérifiée sur processeur ; ⚠ pas encore sur un vrai
-  Coral.
+  Vérifié sur un Coral USB dans un LXC Proxmox : 11 ms par image ; ⚠ Coral
+  PCIe et Docker pas encore essayés.
 - IA intégrée sur **carte graphique** : NVIDIA (CUDA 13, ONNX Runtime GPU)
   ou Intel (OpenVINO), le processeur en secours, réglage « Calcul »
   (automatique par défaut) ; `rustnvr-update --gpu openvino|cuda`, images
