@@ -8,6 +8,7 @@
 
 #[cfg(feature = "edgetpu")]
 pub mod edgetpu;
+#[cfg(any(feature = "onnx", feature = "edgetpu"))]
 mod labels;
 pub mod models;
 #[cfg(feature = "onnx")]
