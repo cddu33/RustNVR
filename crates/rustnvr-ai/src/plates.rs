@@ -97,10 +97,9 @@ impl PlateReader {
     pub fn load(detector: &Path, reader: &Path) -> Result<Self, String> {
         // Two small models: on the processor, the graphics card (if any)
         // left to the recognition.
-        let cpu = rustnvr_core::config::Accelerator::Cpu;
         match (
-            crate::ort_engine::open(detector, cpu),
-            crate::ort_engine::open(reader, cpu),
+            crate::ort_engine::open_on(detector, false),
+            crate::ort_engine::open_on(reader, false),
         ) {
             (Ok(Some(d)), Ok(Some(r))) => {
                 let size = crate::ort_engine::square_input(&d.session).unwrap_or(384);
@@ -173,7 +172,7 @@ impl PlateReader {
         jpeg: &[u8],
         vehicles: &[[f32; 4]],
     ) -> Result<Vec<Option<Plate>>, AiError> {
-        let (rgb, width, height) = crate::onnx::decode_rgb(jpeg)?;
+        let (rgb, width, height) = crate::picture::decode_rgb(jpeg)?;
         let picture = Picture {
             rgb: &rgb,
             width,

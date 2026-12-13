@@ -1787,10 +1787,12 @@ pub enum AiProviderConfig {
     Onnx {
         /// Path of the model file, e.g. `/var/lib/rustnvr/yolox_nano.onnx`.
         model: PathBuf,
-        /// Where ONNX Runtime computes: the graphics card when there is one
-        /// (`auto`, the default), or a given one.
-        #[serde(default, skip_serializing_if = "Accelerator::is_auto")]
-        accelerator: Accelerator,
+        /// What computes: `auto` (default: the Intel graphics chip through
+        /// OpenVINO once it is downloaded in Paramètres → Intelligence
+        /// artificielle and the chip answers, else the processor) or `cpu`
+        /// (the processor only).
+        #[serde(default, skip_serializing_if = "OnnxDevice::is_auto")]
+        device: OnnxDevice,
     },
     /// Built-in recognition on a Google Coral (Edge TPU): an SSD model
     /// compiled for it (`*_edgetpu.tflite`), run by TensorFlow Lite with
@@ -1807,30 +1809,6 @@ pub enum AiProviderConfig {
     },
 }
 
-/// Where the built-in recognition (`onnx`) computes, with ONNX Runtime.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Accelerator {
-    /// An NVIDIA card (CUDA), else an Intel graphics chip (OpenVINO), else
-    /// the processor: what the installed ONNX Runtime and the machine allow.
-    #[default]
-    Auto,
-    /// The processor only.
-    Cpu,
-    /// An NVIDIA card, with the CUDA build of ONNX Runtime.
-    Cuda,
-    /// An Intel graphics chip (or `RUSTNVR_OPENVINO_DEVICE`), with the
-    /// OpenVINO build of ONNX Runtime.
-    Openvino,
-}
-
-impl Accelerator {
-    /// The default (for serialization).
-    pub fn is_auto(&self) -> bool {
-        *self == Self::Auto
-    }
-}
-
 /// Whether `device` is a valid `ai.provider.device` of `edgetpu`.
 fn edgetpu_device_ok(device: &str) -> bool {
     let (bus, index) = match device.split_once(':') {
@@ -1839,6 +1817,27 @@ fn edgetpu_device_ok(device: &str) -> bool {
     };
     device == "cpu"
         || (matches!(bus, "usb" | "pci") && index.is_none_or(|i| i.parse::<u8>().is_ok()))
+}
+
+/// What runs the built-in recognition.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OnnxDevice {
+    /// The best that answers: the graphics chip of an Intel processor
+    /// (OpenVINO) when it is ready, else the processor.
+    #[default]
+    #[serde(alias = "intel_gpu")]
+    Auto,
+    /// The processor only (ONNX Runtime, else tract), for instance to leave
+    /// the chip to the video conversions.
+    Cpu,
+}
+
+impl OnnxDevice {
+    /// Whether this is the default, `auto`.
+    pub fn is_auto(&self) -> bool {
+        *self == Self::Auto
+    }
 }
 
 impl AiConfig {
@@ -3109,7 +3108,7 @@ main = { url = \"rtsp://x/b\" }
     }
 
     #[test]
-    fn the_accelerator_is_auto_unless_chosen() {
+    fn the_device_is_auto_unless_chosen() {
         let dir = tempfile::tempdir().expect("dir");
         let model = dir.path().join("yolox_s.onnx");
         std::fs::write(&model, b"onnx").expect("model");
@@ -3120,26 +3119,21 @@ main = { url = \"rtsp://x/b\" }
             )
         };
         let auto = Config::from_toml_with_env(&toml(""), no_env).expect("valid");
-        assert!(matches!(
-            auto.ai.provider,
-            Some(AiProviderConfig::Onnx {
-                accelerator: Accelerator::Auto,
-                ..
-            })
-        ));
-        let cuda =
-            Config::from_toml_with_env(&toml(", accelerator = \"cuda\""), no_env).expect("valid");
-        assert!(matches!(
-            cuda.ai.provider,
-            Some(AiProviderConfig::Onnx {
-                accelerator: Accelerator::Cuda,
-                ..
-            })
-        ));
-        assert!(Config::from_toml_with_env(&toml(", accelerator = \"tpu\""), no_env).is_err());
+        let device = |c: &Config| match &c.ai.provider {
+            Some(AiProviderConfig::Onnx { device, .. }) => Some(*device),
+            _ => None,
+        };
+        assert_eq!(device(&auto), Some(OnnxDevice::Auto));
+        let cpu = Config::from_toml_with_env(&toml(", device = \"cpu\""), no_env).expect("valid");
+        assert_eq!(device(&cpu), Some(OnnxDevice::Cpu));
+        // The name of the test builds.
+        let old =
+            Config::from_toml_with_env(&toml(", device = \"intel_gpu\""), no_env).expect("valid");
+        assert_eq!(device(&old), Some(OnnxDevice::Auto));
+        assert!(Config::from_toml_with_env(&toml(", device = \"tpu\""), no_env).is_err());
         // Written back without the default.
         let written = toml::to_string(&auto.ai.provider).expect("toml");
-        assert!(!written.contains("accelerator"), "{written}");
+        assert!(!written.contains("device"), "{written}");
     }
 
     #[test]

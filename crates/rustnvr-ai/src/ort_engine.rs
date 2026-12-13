@@ -10,22 +10,22 @@
 //! program (the archive's layout: `/usr/local/bin` → `/usr/local/lib`),
 //! `/usr/local/lib/rustnvr/` and `/usr/lib/rustnvr/`.
 //!
-//! The computation goes to a graphics card when the library has its
-//! execution provider (the CUDA build for NVIDIA, the OpenVINO build for
-//! Intel, scripts/fetch-onnxruntime.sh) and the card answers: each device of
-//! the `accelerator` setting is tried in turn, the processor last.
-//!
 //! One picture is spread over the processor cores that RustNVR may use
 //! (those of a LXC, a Docker `cpus` limit or a CPU affinity count, not the
 //! machine's), or over `RUSTNVR_AI_THREADS` of them (to leave one free, on
 //! a Raspberry Pi for instance). Idle threads do not spin between pictures
 //! (ONNX Runtime's default, which burns processor time on a shared machine).
+//!
+//! With an [`Accelerator`] set before the first model (the Intel graphics
+//! chip, `crate::openvino`, or an NVIDIA card, `crate::cuda`), its build of
+//! the library is loaded instead, and each model is first offered to the
+//! chip; a model the chip cannot take runs on the processor with the same
+//! library.
 
 use ort::environment::Environment;
-use ort::ep::ExecutionProvider as _;
 use ort::session::Session;
+use ort::session::builder::SessionBuilder;
 use ort::value::{Tensor, ValueType};
-use rustnvr_core::config::Accelerator;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -36,6 +36,62 @@ const LIBRARY: &str = "libonnxruntime.so";
 /// twice); `Err`: why ONNX Runtime is not used.
 static ENVIRONMENT: OnceLock<Result<(Environment, PathBuf), String>> = OnceLock::new();
 
+/// A graphics chip to compute on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Accelerator {
+    /// The build of `libonnxruntime.so` that has its execution provider.
+    pub library: PathBuf,
+    /// The execution provider.
+    pub provider: Provider,
+}
+
+/// How a model reaches the chip.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Provider {
+    /// OpenVINO (an Intel graphics chip).
+    OpenVino {
+        /// OpenVINO device: `GPU` (the Intel graphics chip).
+        device: String,
+        /// Where OpenVINO keeps the compiled models (seconds saved at start).
+        cache_dir: PathBuf,
+    },
+    /// CUDA (an NVIDIA card); NVIDIA's libraries are next to `library`.
+    Cuda,
+}
+
+/// The accelerator asked for: it decides the library until one is loaded,
+/// then only whether new models go to the chip.
+static ACCELERATOR: std::sync::Mutex<Option<Accelerator>> = std::sync::Mutex::new(None);
+
+/// Asks for `accelerator`, or for the processor (`None`), for the models
+/// loaded from now on. Going to the chip needs its library: once another
+/// one is loaded (the library is chosen once per process), it waits for
+/// the next start. Returns whether the models now go where asked.
+pub fn set_accelerator(accelerator: Option<Accelerator>) -> bool {
+    let effective = match (&accelerator, loaded_library()) {
+        (Some(acc), Some(loaded)) => acc.library == loaded,
+        _ => true,
+    };
+    *ACCELERATOR.lock().unwrap_or_else(|e| e.into_inner()) = accelerator;
+    effective
+}
+
+/// The library loaded, once a model was (`None` before, or with tract).
+pub fn loaded_library() -> Option<PathBuf> {
+    match ENVIRONMENT.get() {
+        Some(Ok((_, path))) => Some(path.clone()),
+        _ => None,
+    }
+}
+
+/// The accelerator asked for, if any.
+fn accelerator() -> Option<Accelerator> {
+    ACCELERATOR
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
 /// The library to load, or `None` when there is none (or `off`).
 fn library() -> Option<PathBuf> {
     if let Some(chosen) = std::env::var_os("RUSTNVR_ORT_LIB") {
@@ -43,6 +99,9 @@ fn library() -> Option<PathBuf> {
             return None;
         }
         return Some(PathBuf::from(chosen));
+    }
+    if let Some(acc) = accelerator().filter(|a| a.library.is_file()) {
+        return Some(acc.library.clone());
     }
     let next_to_program = std::env::current_exe().ok().and_then(|exe| {
         exe.parent()
@@ -93,158 +152,113 @@ pub(crate) fn threads() -> usize {
         .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()))
 }
 
-/// Where a session of ONNX Runtime computes.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum Device {
-    /// The processor (the CPU execution provider).
-    Cpu,
-    /// An NVIDIA card (CUDA execution provider).
-    Cuda,
-    /// OpenVINO, on the device it was given (`GPU`, `NPU`, `CPU`…).
-    OpenVino(String),
+/// A model opened with ONNX Runtime.
+pub(crate) struct Opened {
+    pub session: Session,
+    /// The library it runs on.
+    pub library: PathBuf,
+    /// Processor threads of one picture (on the processor).
+    pub threads: usize,
+    /// Where it computes: `CPU`, `GPU NVIDIA` through CUDA, or `GPU Intel`
+    /// through OpenVINO (`CPU (OpenVINO)` when OpenVINO is asked for the
+    /// processor, in trials).
+    pub device: &'static str,
 }
 
-impl Device {
-    /// Shown in the interface and the log: `GPU NVIDIA · CUDA`,
-    /// `GPU Intel · OpenVINO`, `CPU · ONNX Runtime`.
-    pub(crate) fn label(&self) -> String {
-        match self {
-            Self::Cpu => "CPU · ONNX Runtime".to_owned(),
-            Self::Cuda => "GPU NVIDIA · CUDA".to_owned(),
-            Self::OpenVino(d) if d.starts_with("GPU") => "GPU Intel · OpenVINO".to_owned(),
-            Self::OpenVino(d) if d.starts_with("NPU") => "NPU Intel · OpenVINO".to_owned(),
-            Self::OpenVino(d) => format!("{d} · OpenVINO"),
-        }
-    }
-}
-
-/// OpenVINO device for `openvino` and `auto`: `RUSTNVR_OPENVINO_DEVICE`
-/// (`GPU`, `GPU.1`, `NPU`, `CPU`…), else the Intel graphics chip.
-fn openvino_device() -> String {
-    std::env::var("RUSTNVR_OPENVINO_DEVICE")
-        .ok()
-        .map(|d| d.trim().to_owned())
-        .filter(|d| !d.is_empty() && d.chars().all(|c| c.is_ascii_alphanumeric() || c == '.'))
-        .unwrap_or_else(|| "GPU".to_owned())
-}
-
-/// The devices to try for `accelerator`, in order; the processor last.
-fn candidates(accelerator: Accelerator) -> Vec<Device> {
-    let openvino = Device::OpenVino(openvino_device());
-    match accelerator {
-        Accelerator::Cpu => vec![Device::Cpu],
-        Accelerator::Cuda => vec![Device::Cuda, Device::Cpu],
-        Accelerator::Openvino => vec![openvino, Device::Cpu],
-        // As Frigate: CUDA before OpenVINO.
-        Accelerator::Auto => vec![Device::Cuda, openvino, Device::Cpu],
-    }
-}
-
-/// NVIDIA libraries shipped with the CUDA build of ONNX Runtime
-/// (`<library folder>/cuda`, scripts/fetch-onnxruntime.sh), loaded before
-/// the CUDA provider so that it finds them; those of the system otherwise.
-fn preload_cuda(library: &Path) {
-    static DONE: OnceLock<()> = OnceLock::new();
-    DONE.get_or_init(|| {
-        let Some(dir) = library.parent().map(|d| d.join("cuda")) else {
-            return;
-        };
-        if !dir.is_dir() {
-            return;
-        }
-        for name in ort::ep::cuda::CUDA_DYLIBS
-            .iter()
-            .chain(ort::ep::cuda::CUDNN_DYLIBS)
-        {
-            let path = dir.join(name);
-            if path.is_file()
-                && let Err(e) = ort::util::preload_dylib(&path)
-            {
-                tracing::warn!(library = %path.display(), error = %e, "cannot load an NVIDIA library");
-            }
-        }
-    });
-}
-
-/// A session for `model` on `device`.
-fn session_on(
-    env: &Environment,
-    library: &Path,
-    model: &Path,
-    device: &Device,
-    threads: usize,
-) -> Result<Session, String> {
-    let mut builder = Session::builder(env)
-        .map_err(|e| e.to_string())?
-        .with_intra_threads(threads)
-        .map_err(|e| e.to_string())?
-        .with_intra_op_spinning(false)
-        .map_err(|e| e.to_string())?;
-    match device {
-        Device::Cpu => {}
-        Device::Cuda => {
-            preload_cuda(library);
-            ort::ep::CUDA::default()
-                .register(&mut builder)
-                .map_err(|e| e.to_string())?;
-        }
-        Device::OpenVino(target) => {
-            let mut openvino = ort::ep::OpenVINO::default().with_device_type(target);
-            // Compiled models kept next to the model (a GPU compiles for
-            // seconds at each start otherwise), when that folder is writable.
-            if let Some(cache) = model.parent().map(|d| d.join("openvino-cache"))
-                && std::fs::create_dir_all(&cache).is_ok()
-            {
-                openvino = openvino.with_cache_dir(cache.display());
-            }
-            openvino.register(&mut builder).map_err(|e| e.to_string())?;
-        }
-    }
-    builder.commit_from_file(model).map_err(|e| e.to_string())
-}
-
-/// A model opened with ONNX Runtime: the session, the library, the threads
-/// it uses, where it computes, and why the devices tried before it did not
-/// work (empty when the first one did). `Ok(None)`: no library installed,
+/// A model opened with ONNX Runtime: offered to the accelerator first when
+/// `chip` and one is set (it falls back to the processor when the chip does
+/// not take it), else on the processor. `Ok(None)`: no library installed,
 /// tract is used.
-pub(crate) fn open(model: &Path, accelerator: Accelerator) -> Result<Option<Opened>, String> {
+pub(crate) fn open_on(model: &Path, chip: bool) -> Result<Option<Opened>, String> {
     let Some((env, library)) = environment()? else {
         return Ok(None);
     };
     let threads = threads();
-    let mut skipped = Vec::new();
-    for device in candidates(accelerator) {
-        match session_on(env, library, model, &device, threads) {
+    let fail =
+        |e: &dyn std::fmt::Display| format!("ONNX Runtime cannot open {}: {e}", model.display());
+    let builder = || -> Result<SessionBuilder, String> {
+        Session::builder(env)
+            .map_err(|e| fail(&e))?
+            .with_intra_threads(threads)
+            .map_err(|e| fail(&e))?
+            .with_intra_op_spinning(false)
+            .map_err(|e| fail(&e))
+    };
+    if let Some(acc) = accelerator().filter(|a| chip && &a.library == library) {
+        let (provider, device) = match &acc.provider {
+            Provider::OpenVino { device, cache_dir } => (
+                ort::ep::OpenVINO::default()
+                    .with_device_type(device)
+                    .with_cache_dir(cache_dir.display())
+                    .build()
+                    .error_on_failure(),
+                match device.get(..3) {
+                    Some("GPU") => "GPU Intel",
+                    Some("NPU") => "NPU Intel",
+                    _ => "CPU (OpenVINO)",
+                },
+            ),
+            Provider::Cuda => {
+                preload_cuda(library);
+                (
+                    ort::ep::CUDA::default().build().error_on_failure(),
+                    "GPU NVIDIA",
+                )
+            }
+        };
+        // No weights repacked for ONNX Runtime's own processor kernels: the
+        // chip runs the model, and that second copy of the weights only
+        // took memory (YOLOX-m with OpenVINO: 417 → 313 MB, same speed;
+        // docs/MESURES.md).
+        let on_chip = builder()?
+            .with_prepacking(false)
+            .map_err(|e| fail(&e))
+            .and_then(|b| b.with_execution_providers([provider]).map_err(|e| fail(&e)))
+            .and_then(|mut b| b.commit_from_file(model).map_err(|e| fail(&e)));
+        match on_chip {
             Ok(session) => {
                 return Ok(Some(Opened {
                     session,
                     library: library.clone(),
                     threads,
                     device,
-                    skipped,
                 }));
             }
-            // The processor is the last: its error is the model's.
-            Err(e) if device == Device::Cpu => {
-                return Err(format!("ONNX Runtime cannot open {}: {e}", model.display()));
-            }
-            Err(e) => {
-                tracing::debug!(device = device.label(), error = %e, "execution provider not usable");
-                skipped.push((device, e));
-            }
+            Err(e) => tracing::warn!(
+                device,
+                error = %e,
+                "the graphics chip does not take this model: it runs on the processor"
+            ),
         }
     }
-    Err(format!("ONNX Runtime cannot open {}", model.display()))
+    let session = builder()?.commit_from_file(model).map_err(|e| fail(&e))?;
+    Ok(Some(Opened {
+        session,
+        library: library.clone(),
+        threads,
+        device: "CPU",
+    }))
 }
 
-/// A model opened by [`open`].
-pub(crate) struct Opened {
-    pub(crate) session: Session,
-    pub(crate) library: PathBuf,
-    pub(crate) threads: usize,
-    pub(crate) device: Device,
-    /// The devices tried before, and why they did not work.
-    pub(crate) skipped: Vec<(Device, String)>,
+/// Loads NVIDIA's libraries downloaded next to the CUDA build of the
+/// library (`crate::cuda`), once, so that its CUDA provider finds them
+/// (they are not in the linker's path). A missing one is only logged: the
+/// provider then says what it lacks, and the model runs on the processor.
+fn preload_cuda(library: &Path) {
+    static DONE: OnceLock<()> = OnceLock::new();
+    DONE.get_or_init(|| {
+        let Some(dir) = library.parent() else {
+            return;
+        };
+        let wanted = ort::ep::cuda::CUDA_DYLIBS
+            .iter()
+            .chain(ort::ep::cuda::CUDNN_DYLIBS);
+        for name in wanted {
+            if let Err(e) = ort::util::preload_dylib(dir.join(name)) {
+                tracing::warn!(library = name, error = %e, "cannot load an NVIDIA library");
+            }
+        }
+    });
 }
 
 /// Side of the square `1×3×side×side` input of `session`, if it fixes one.
@@ -261,14 +275,11 @@ pub(crate) fn square_input(session: &Session) -> Option<usize> {
         })
 }
 
-/// A YOLOX model opened with ONNX Runtime for `accelerator`, and the side
-/// of its square input (416 when the model does not fix it, as with tract).
-/// `Ok(None)`: no library installed, tract is used.
-pub(crate) fn load(
-    model: &Path,
-    accelerator: Accelerator,
-) -> Result<Option<(Opened, usize)>, String> {
-    let Some(opened) = open(model, accelerator)? else {
+/// A YOLOX model opened with ONNX Runtime and the side of its square input
+/// (416 when the model does not fix it, as with tract). `Ok(None)`: no
+/// library installed, tract is used.
+pub(crate) fn load(model: &Path, chip: bool) -> Result<Option<(Opened, usize)>, String> {
+    let Some(opened) = open_on(model, chip)? else {
         return Ok(None);
     };
     let size = square_input(&opened.session).unwrap_or(416);

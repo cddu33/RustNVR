@@ -5,8 +5,6 @@
 #   ghcr.io/guiyomee/rustnvr:sha-abc1234  every build
 # (A fork publishes to its own ghcr.io/<owner>/<repository>.)
 # For linux/amd64 and linux/arm64 (Raspberry Pi 4 and 5, other ARM 64-bit).
-# The same tags ending in -openvino (Intel graphics chip) and -cuda (NVIDIA
-# card): ONNX Runtime for the graphics card, linux/amd64 only.
 # Pull requests are checked, never published.
 name: Checks and Docker image
 
@@ -71,8 +69,6 @@ jobs:
       matrix:
         include:
           - { variant: cpu, platforms: "linux/amd64,linux/arm64", suffix: "" }
-          - { variant: openvino, platforms: linux/amd64, suffix: "-openvino" }
-          - { variant: cuda, platforms: linux/amd64, suffix: "-cuda" }
     runs-on: ubuntu-latest
     timeout-minutes: 90
     permissions:
@@ -101,7 +97,11 @@ jobs:
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ${{ steps.image.outputs.name }}
+          # latest=false: metadata-action would otherwise add :latest to every
+          # v* tag, a pre-release included (2026.12.01-rc.1 became :latest);
+          # :latest comes only from the line below, a push to main.
           flavor: |
+            latest=false
             suffix=${{ matrix.suffix }},onlatest=true
           tags: |
             type=raw,value=latest,enable={{is_default_branch}}
@@ -116,8 +116,6 @@ jobs:
         with:
           context: .
           platforms: ${{ matrix.platforms }}
-          build-args: |
-            ORT_VARIANT=${{ matrix.variant }}
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}

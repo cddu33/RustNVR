@@ -168,6 +168,9 @@ pub fn is_downloaded(model: &ModelInfo, path: &Path) -> bool {
         && std::fs::read(path).is_ok_and(|data| hex_sha256(&Sha256::digest(&data)) == model.sha256)
 }
 
+/// Start of the error when the server could not be reached.
+const UNREACHABLE: &str = "téléchargement impossible";
+
 /// Downloads `model` into `dir` (created if needed), unless the right file
 /// is already there, and returns its path. The file is written next to its
 /// final name and only renamed once its size and SHA-256 are checked.
@@ -185,9 +188,18 @@ pub async fn download(model: &ModelInfo, dir: &Path) -> Result<PathBuf, String> 
         .await
         .map_err(|e| format!("impossible de créer {} : {e}", dir.display()))?;
     let part = dir.join(format!("{}.part", model.file));
-    let result = tokio::time::timeout(DOWNLOAD_TIMEOUT, fetch(model, &part))
-        .await
-        .unwrap_or_else(|_| Err("téléchargement trop long, abandonné".to_owned()));
+    let attempt = || async {
+        tokio::time::timeout(DOWNLOAD_TIMEOUT, fetch(model, &part))
+            .await
+            .unwrap_or_else(|_| Err("téléchargement trop long, abandonné".to_owned()))
+    };
+    let mut result = attempt().await;
+    // The server could not be reached (a name the local DNS failed to
+    // resolve, an IPv6 address without IPv6): one more try a moment later.
+    if result.as_ref().is_err_and(|e| e.starts_with(UNREACHABLE)) {
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        result = attempt().await;
+    }
     if let Err(e) = result {
         let _ = tokio::fs::remove_file(&part).await;
         return Err(e);
@@ -220,12 +232,11 @@ async fn fetch(model: &ModelInfo, part: &Path) -> Result<(), String> {
         .connect_timeout(Duration::from_secs(20))
         .build()
         .map_err(|e| e.to_string())?;
-    let mut response = client.get(model.url).send().await.map_err(|e| {
-        format!(
-            "téléchargement impossible (accès à Internet ?) : {}",
-            with_causes(&e)
-        )
-    })?;
+    let mut response = client
+        .get(model.url)
+        .send()
+        .await
+        .map_err(|e| format!("{UNREACHABLE} (accès à Internet ?) : {}", with_causes(&e)))?;
     if !response.status().is_success() {
         return Err(format!(
             "téléchargement refusé par le serveur : {}",
