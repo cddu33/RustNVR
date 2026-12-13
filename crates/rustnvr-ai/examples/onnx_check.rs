@@ -1,47 +1,69 @@
 //! Runs the built-in recognition on JPEG files and prints what it finds,
 //! with the time taken: `cargo run --release --example onnx_check --features
-//! onnx -- [--accelerator auto|cpu|cuda|openvino] model.onnx picture.jpg…`
+//! onnx -- model.onnx picture.jpg…`
+//!
+//! With `RUSTNVR_OPENVINO=<folder>`, the OpenVINO package is installed in
+//! `<folder>/openvino` (downloaded once) and the model is offered to the
+//! OpenVINO device `RUSTNVR_OPENVINO_DEVICE` (`GPU` by default; `CPU` runs
+//! OpenVINO on the processor). With `RUSTNVR_CUDA=<folder>`, the CUDA
+//! package is installed in `<folder>/cuda` and the model offered to the
+//! NVIDIA card.
 
 use rustnvr_ai::onnx::OnnxDetector;
-use rustnvr_core::config::Accelerator;
 use std::time::Instant;
 
 fn main() -> Result<(), String> {
-    let mut args: Vec<String> = std::env::args().skip(1).collect();
-    let accelerator = match args.iter().position(|a| a == "--accelerator") {
-        Some(i) if i + 1 < args.len() => {
-            let value = args.remove(i + 1);
-            args.remove(i);
-            match value.as_str() {
-                "auto" => Accelerator::Auto,
-                "cpu" => Accelerator::Cpu,
-                "cuda" => Accelerator::Cuda,
-                "openvino" => Accelerator::Openvino,
-                other => {
-                    return Err(format!(
-                        "--accelerator {other}: auto, cpu, cuda or openvino"
-                    ));
-                }
+    let mut args = std::env::args().skip(1);
+    let model = args
+        .next()
+        .ok_or("usage: onnx_check MODEL.onnx PICTURE.jpg…")?;
+    if let Some(data) = std::env::var_os("RUSTNVR_CUDA") {
+        let data = std::path::PathBuf::from(data);
+        let library = match rustnvr_ai::cuda::installed(&data) {
+            Some(library) => library,
+            None => {
+                let started = Instant::now();
+                let runtime = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
+                let library = runtime.block_on(rustnvr_ai::cuda::install(&data))?;
+                println!("CUDA installed in {} s", started.elapsed().as_secs());
+                library
             }
-        }
-        _ => Accelerator::Auto,
-    };
-    let mut args = args.into_iter();
-    let model = args.next().ok_or(
-        "usage: onnx_check [--accelerator auto|cpu|cuda|openvino] MODEL.onnx PICTURE.jpg…",
-    )?;
+        };
+        rustnvr_ai::set_accelerator(Some(rustnvr_ai::Accelerator {
+            library,
+            provider: rustnvr_ai::Provider::Cuda,
+        }));
+    } else if let Some(data) = std::env::var_os("RUSTNVR_OPENVINO") {
+        let data = std::path::PathBuf::from(data);
+        let library = match rustnvr_ai::openvino::installed(&data) {
+            Some(library) => library,
+            None => {
+                let started = Instant::now();
+                let runtime = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
+                let library = runtime.block_on(rustnvr_ai::openvino::install(&data))?;
+                println!("OpenVINO installed in {} s", started.elapsed().as_secs());
+                library
+            }
+        };
+        let device = std::env::var("RUSTNVR_OPENVINO_DEVICE").unwrap_or_else(|_| "GPU".into());
+        rustnvr_ai::set_accelerator(Some(rustnvr_ai::Accelerator {
+            library,
+            provider: rustnvr_ai::Provider::OpenVino {
+                device,
+                cache_dir: rustnvr_ai::openvino::dir(&data).join("cache"),
+            },
+        }));
+    }
     let started = Instant::now();
-    let detector = OnnxDetector::load_on(model.as_ref(), accelerator)?;
+    let detector = OnnxDetector::load(model.as_ref())?;
     println!(
-        "model loaded in {} ms (input {}×{}) on {}",
+        "model loaded in {} ms (input {}×{}) on {} ({})",
         started.elapsed().as_millis(),
         detector.input_size(),
         detector.input_size(),
-        detector.device()
+        detector.device(),
+        detector.engine()
     );
-    if let Some(why) = detector.fallback() {
-        println!("not on the graphics card: {why}");
-    }
     let mut times = Vec::new();
     for path in args {
         let jpeg = std::fs::read(&path).map_err(|e| format!("{path}: {e}"))?;
