@@ -100,12 +100,25 @@ résumé est dans le [README](../README.fr.md) ; les limites connues aussi.
   dans un navigateur.
 - Interface Web (React) servie par RustNVR : vue d'ensemble, caméras et état
   RTSP, lecture des enregistrements avec timeline, stockage, paramètres ;
-  direct vidéo sans réencodage (≈ 0,5 s de latence mesurée en local) ; option
+  direct vidéo sans réencodage (≈ 0,5 s de latence mesurée en local ; sur
+  iPhone, iOS 17.1 et plus, non testé) ; option
   « Faible latence » par WebRTC (prototype, H.264, réseau local uniquement :
   0,3 à 0,7 s d'avance sur le direct standard mesurées). Les fonctions
   indisponibles sur le serveur sont affichées comme « non disponibles ». Une
   [démo en ligne](https://guiyomee.github.io/RustNVR/) montre l'interface avec
   des données fictives.
+- Interface en français, en anglais et en danois (`da.json`, Bent /
+  SirBlondieDK, issue #38) ; autres langues par fichiers de
+  traduction par clés, livrés (`web/src/locales/`) ou posés à côté de la
+  configuration (`lang/<code>.json`, qui peut aussi changer des mots du
+  français ou de l'anglais), un texte non traduit restant en anglais
+  (non publié, issue #38) — testé : compilation avec un fichier d'essai,
+  routes `GET /languages`, danois vu dans un navigateur sur le LXC 211
+  (13/12).
+- Faux mouvements de nuit (depuis la 2026.12.01) : « Ignorer les petites
+  taches » (pluie, neige, insectes, feuilles ; mesuré sur de vrais
+  enregistrements) et « Seulement si l'IA reconnaît un objet » (⚠ pas encore
+  vu sur une vraie nuit), par caméra.
 - Détection de mouvement sans IA, activée caméra par caméra (onglet
   « Détection ») : FFmpeg décode le sous-flux en petites images grises
   (320 px, 5 images/s), comparées à un fond adaptatif ; zones polygonales avec
@@ -115,12 +128,25 @@ résumé est dans le [README](../README.fr.md) ; les limites connues aussi.
   demande. Programmation horaire par caméra : jours et heures où la
   détection compte (et où une caméra « sur mouvement » enregistre).
   Coût mesuré : 2,4 % d'un cœur pour FFmpeg sur un sous-flux H.265 768×432.
+- Masques de confidentialité (8 par caméra) en rectangle ou, depuis la
+  2026.12.02, en polygone (3 à 32 coins) : noircis par FFmpeg en bandes
+  horizontales de 1/90 de la hauteur qui recouvrent toujours le polygone ;
+  la détection et l'IA utilisent le vrai polygone. Tests unitaires (aucun
+  point du polygone hors des bandes, carré en un seul rectangle, U concave) ;
+  ⚠ pas encore essayé sur une vraie caméra.
 - IA optionnelle, désactivée par défaut et sans modèle fourni : l'image de
   chaque événement est analysée par un modèle YOLOX exécuté par RustNVR
   (31 ms par image, sans autre programme ; avec ONNX Runtime, livré dans
   l'archive Debian / Proxmox, 2 à 4 fois plus vite que tract : testé sur la
   VM et un Raspberry Pi 4, ⚠ pas encore sur le LXC) ou envoyée à un serveur DeepStack /
-  CodeProject.AI (objets reconnus dans l'API, MQTT et l'interface) ; un seuil
+  CodeProject.AI (objets reconnus dans l'API, MQTT et l'interface). Sur un
+  processeur Intel de 6e génération ou plus, l'IA intégrée peut calculer sur
+  la puce graphique avec OpenVINO, téléchargé à la demande avec le pilote
+  d'Intel (YOLOX-m 180 ms au lieu de 446 ms sur une HD 530 ; testé sur la
+  HD 530 dans un LXC Debian 13, ⚠ pas sur une puce de 12e génération ou plus,
+  ni dans Docker) ; sur une carte NVIDIA (Turing ou plus récente), avec CUDA
+  téléchargé à la demande (depuis la 2026.12.01, ⚠ pas encore essayé sur une
+  vraie carte) ; un seuil
   plus exigeant la nuit est possible, à heures fixes ou dès que la caméra
   passe en vision nocturne ([AI.md](AI.md)).
 - IA sur **Google Coral** (USB ou PCIe), sans autre programme : modèle SSD
@@ -130,18 +156,21 @@ résumé est dans le [README](../README.fr.md) ; les limites connues aussi.
   ([AI.md](AI.md#google-coral-edgetpu--lia-sur-edge-tpu-sans-autre-programme)).
   Vérifié sur un Coral USB dans un LXC Proxmox : 11 ms par image ; ⚠ Coral
   PCIe et Docker pas encore essayés.
-- IA intégrée sur **carte graphique** : NVIDIA (CUDA 13, ONNX Runtime GPU)
-  ou Intel (OpenVINO), le processeur en secours, réglage « Calcul »
-  (automatique par défaut) ; `rustnvr-update --gpu openvino|cuda`, images
-  Docker `-openvino` / `-cuda` ([AI.md](AI.md#carte-graphique-gpu)).
-  OpenVINO vérifié sur processeur (mêmes détections) ; ⚠ pas encore sur une
-  vraie carte graphique.
+- *(Après la 2026.12.02-rc.2)* L'IA regarde de plus près ce qui bouge peu
+  (activé par défaut) : quand le mouvement est petit (un chat au fond du
+  jardin) et qu'aucun objet reconnu sur l'image entière ne le recouvre, un
+  carré du flux principal autour de lui est analysé à son tour
+  ([AI.md](AI.md#fonctionnement)). Essayé sur une vidéo rejouée comme une
+  caméra : le zoom se lance et suit le mouvement ; ⚠ pas encore vu
+  reconnaître un vrai animal.
 - Lecture des plaques d'immatriculation (facultative, deux petits modèles
   MIT à télécharger) : sur une image du flux principal, la plaque de chaque
   véhicule reconnu va dans l'événement, l'API, MQTT et les webhooks
   (`{plaque}`), et se cherche dans Événements. Essayée sur 89 photos de
   plaques françaises (86 lectures, toutes justes sauf deux incomplètes ;
-  146 ms par image avec ONNX Runtime) ; ⚠ pas encore sur de vraies caméras.
+  146 ms par image avec ONNX Runtime) ; vue lue sur une vraie caméra chez un
+  utilisateur (issue GitHub #23) ; ⚠ nuit et taux de lecture pas encore
+  relevés.
 - Stockage S3 (Amazon, MinIO, Backblaze, Wasabi…) et SFTP : les segments
   sont écrits dans un dossier d'attente local puis envoyés un par un
   (reprise automatique après une coupure, rien n'est perdu au redémarrage) ;
@@ -181,8 +210,20 @@ résumé est dans le [README](../README.fr.md) ; les limites connues aussi.
 - MQTT et découverte Home Assistant, configurables dans Paramètres → MQTT :
   mouvement, connexion, enregistrement, interrupteur de détection, image du
   dernier mouvement par caméra ; commandes : mode d'enregistrement, événement
-  manuel, capture tout de suite, pause de la détection sur toutes les caméras
-  (mode présent / absent) ([MQTT.md](MQTT.md)).
+  manuel (d'une durée donnée, ou de `ON` à `OFF` depuis la 2026.12.02),
+  capture tout de suite, pause de la détection sur toutes les caméras
+  (mode présent / absent) ([MQTT.md](MQTT.md)). Entité « Dernier
+  time-lapse » (depuis la 2026.12.02, ⚠ pas encore vue dans Home Assistant). Avec l'IA, capteurs
+  « Personne », « Véhicule » et « Animal » (depuis la 2026.12.02 pour les deux
+  derniers ; tests unitaires, ⚠ pas encore vus dans un vrai Home Assistant).
+- Clips des événements (depuis la 2026.12.02, désactivés par défaut,
+  Paramètres → MQTT) : un MP4 H.264 de chaque événement terminé (secondes
+  avant / après, durée, taille et définition réglables, masques compris,
+  gardé 7 jours par défaut), adresse sans compte impossible à deviner, donnée
+  sur MQTT (« Clip en cours », « Dernier clip ») et aux webhooks JSON
+  (« Clip prêt »). Prêt une fois l'enregistrement de la fin écrit (jusqu'à
+  une durée de segment), ou aussitôt que la caméra n'enregistre plus. Tests unitaires et découpage testé avec FFmpeg ;
+  ⚠ pas encore essayé sur une vraie installation ni dans Home Assistant.
 - Notifications coupées pour une seule caméra (onglet Détection, ou
   interrupteur « Notifications » dans Home Assistant), sans toucher à son
   enregistrement ; les pannes passent toujours (⚠ pas encore essayé avec
@@ -231,6 +272,10 @@ résumé est dans le [README](../README.fr.md) ; les limites connues aussi.
   (Debian, Proxmox) : un service root séparé télécharge, vérifie et installe
   la version demandée ; sous Docker, les commandes à lancer (⚠ unité
   systemd pas encore essayée sur un vrai LXC).
+- Redémarrer ou arrêter RustNVR depuis Paramètres → Système (2026.12.01,
+  issue #31) : arrêt propre, relance par systemd ou Docker ; arrêt grisé
+  sous Docker, les deux dans Home Assistant (test d'intégration ; ⚠ pas
+  encore sur un vrai LXC ni un vrai Docker).
 - ARM 64 bits (2026.11.11) : archive `linux-aarch64` compilée en croisé
   depuis Debian 12 par `release.sh` (mise à jour d'un Raspberry Pi 4 sous
   Raspberry Pi OS 13 essayée, ONNX Runtime compris), image Docker
@@ -253,6 +298,12 @@ résumé est dans le [README](../README.fr.md) ; les limites connues aussi.
   comprises, et tout ce qui modifie quelque chose, avec le compte et l'adresse.
 - Journaux `tracing` texte ou JSON ; métriques périodiques par caméra
   (i/s, débit, pertes, reconnexions) et processus (CPU, RSS).
+- Statistiques (Paramètres → Statistiques) : processeur, mémoire, puce
+  graphique, débit et reconnaissance d'objets sur 1 h, 24 h ou 7 jours, pour
+  le serveur et pour chaque caméra (ses FFmpeg et son fil d'enregistrement),
+  avec la moyenne et le pic de chaque minute (gardés 7 jours en base) ;
+  testé par les tests du relevé et de la base, ⚠ pas encore sur la vraie
+  installation.
 - Aucun secret journalisé : identifiants retirés de l'URL, URL affichées sous
   la forme `rtsp://hôte:port`, mots de passe possibles par variable
   d'environnement.
@@ -270,7 +321,12 @@ FFmpeg (vérifié avec `ffprobe -count_frames`) et exportables sans réencodage 
 tel quel, ou converti en H.264 pour un lecteur sans H.265). Par caméra, un
 time-lapse quotidien au choix (une image par minute, 720p, gardé 30 jours dans
 `.timelapse/`) se regarde dans l'onglet Enregistrements — testé par les tests
-unitaires seulement, ⚠ pas encore sur une vraie journée. La lecture dans le
+unitaires seulement, ⚠ pas encore sur une vraie journée. Depuis la
+2026.12.02, jusqu'à 4 time-lapses au choix par caméra (intervalle entre deux
+heures, même heure chaque jour, seulement l'action ; vidéo par jour,
+semaine, mois ou année ; annoncés sur MQTT et aux webhooks JSON) — testés par
+les tests unitaires et un vrai passage FFmpeg (images prises sur deux
+segments puis vidéo assemblée), ⚠ pas encore sur l'installation réelle. La lecture dans le
 navigateur est vérifiée dans Edge pour le H.264 (page Lecture) ; Edge sur la
 machine de test ne décode pas le H.265.
 

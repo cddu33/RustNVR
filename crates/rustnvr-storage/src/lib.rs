@@ -73,6 +73,97 @@ pub enum EventDeletion {
     Ongoing,
 }
 
+/// The events a bulk deletion takes ([`Database::count_selected_events`],
+/// [`Database::delete_selected_events`]): those that **started** in
+/// `[from_ms, to_ms)` and match every filter given.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EventSelection {
+    /// Only this camera (`None`: all of them).
+    pub camera: Option<CameraId>,
+    /// Started at or after this time (ms since the Unix epoch).
+    pub from_ms: i64,
+    /// Started before this time.
+    pub to_ms: i64,
+    /// Only this kind (`None`: motion and manual).
+    pub kind: Option<EventKind>,
+    /// Only events where one of these objects was recognized (labels).
+    pub objects: Option<Vec<String>>,
+    /// Only events in one of these zones (as [`EventFilter::zones`]).
+    pub zones: Option<Vec<String>>,
+    /// Leave the events where any object was recognized.
+    pub keep_recognized: bool,
+    /// Only these events (ids), ticked one by one in the interface.
+    pub ids: Option<Vec<i64>>,
+}
+
+/// How many events of an [`EventSelection`] there are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SelectedEvents {
+    /// Finished: deleted, or to be deleted.
+    pub finished: u64,
+    /// Still going on: never deleted.
+    pub ongoing: u64,
+}
+
+/// Conditions of an [`EventSelection`], bound as `?1`…`?7` by
+/// `bind_selection!`; `end_ms` is left to the caller. A macro, so that the
+/// queries stay `&'static str` (`concat!`).
+macro_rules! selection_where {
+    () => {
+        "start_ms >= ?1 AND start_ms < ?2 \
+     AND (?3 IS NULL OR camera = ?3) AND (?4 IS NULL OR kind = ?4) \
+     AND (?5 IS NULL OR EXISTS (SELECT 1 FROM json_each(events.objects) o \
+          WHERE json_extract(o.value, '$.label') IN (SELECT value FROM json_each(?5)))) \
+     AND (?6 IS NULL OR EXISTS (SELECT 1 FROM json_each(events.zones) z \
+          WHERE z.value IN (SELECT value FROM json_each(?6))) \
+          OR EXISTS (SELECT 1 FROM json_each(events.objects) o \
+          WHERE json_extract(o.value, '$.zone') IN (SELECT value FROM json_each(?6)))) \
+     AND (?7 = 0 OR json_array_length(events.objects) = 0) \
+     AND (?8 IS NULL OR id IN (SELECT value FROM json_each(?8)))"
+    };
+}
+
+/// The values of `selection_where!`, in order.
+struct SelectionParams {
+    from_ms: i64,
+    to_ms: i64,
+    camera: Option<String>,
+    kind: Option<&'static str>,
+    objects: Option<String>,
+    zones: Option<String>,
+    keep_recognized: bool,
+    ids: Option<String>,
+}
+
+impl SelectionParams {
+    fn new(s: &EventSelection) -> Result<Self, DbError> {
+        Ok(Self {
+            from_ms: s.from_ms,
+            to_ms: s.to_ms,
+            camera: s.camera.as_ref().map(|c| c.as_str().to_owned()),
+            kind: s.kind.map(EventKind::as_str),
+            objects: s.objects.as_ref().map(serde_json::to_string).transpose()?,
+            zones: s.zones.as_ref().map(serde_json::to_string).transpose()?,
+            keep_recognized: s.keep_recognized,
+            ids: s.ids.as_ref().map(serde_json::to_string).transpose()?,
+        })
+    }
+}
+
+/// Binds the [`SelectionParams`] `$p` to the query `$q` (any query type).
+macro_rules! bind_selection {
+    ($q:expr, $p:expr) => {
+        $q.bind($p.from_ms)
+            .bind($p.to_ms)
+            .bind($p.camera.as_deref())
+            .bind($p.kind)
+            .bind($p.objects.as_deref())
+            .bind($p.zones.as_deref())
+            .bind($p.keep_recognized)
+            .bind($p.ids.as_deref())
+    };
+}
+
 /// A finished recording segment in the index.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SegmentRecord {
@@ -92,6 +183,25 @@ pub struct SegmentRecord {
     pub bytes: u64,
 }
 
+/// Indexed segments of one camera on one destination for one day, summed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SegmentTotal {
+    /// Storage destination.
+    pub destination: String,
+    /// Camera identifier.
+    pub camera: String,
+    /// `YYYY-MM-DD` directory.
+    pub day: String,
+    /// Number of segments.
+    pub segments: u64,
+    /// Their size.
+    pub bytes: u64,
+    /// Start of the oldest and of the newest one.
+    pub oldest_ms: i64,
+    /// Start of the newest one.
+    pub newest_ms: i64,
+}
+
 fn segment_from_row(r: &SqliteRow) -> Result<SegmentRecord, DbError> {
     let bytes: i64 = r.try_get("bytes")?;
     Ok(SegmentRecord {
@@ -102,6 +212,76 @@ fn segment_from_row(r: &SqliteRow) -> Result<SegmentRecord, DbError> {
         start_ms: r.try_get("start_ms")?,
         end_ms: r.try_get("end_ms")?,
         bytes: u64::try_from(bytes).unwrap_or(0),
+    })
+}
+
+/// A mean and a peak over a minute (or over several, once grouped).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct MeanPeak {
+    /// Mean of the samples.
+    pub mean: f64,
+    /// Highest sample.
+    pub peak: f64,
+}
+
+/// Resource use over one minute, for the statistics page.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct UsageMinute {
+    /// Start of the minute (ms since the Unix epoch).
+    pub minute_ms: i64,
+    /// `""`: the whole server; otherwise a camera id.
+    pub scope: String,
+    /// Processor, in percent of one core (RustNVR and its FFmpeg for the
+    /// server; the processes and threads of the camera otherwise).
+    pub cpu: Option<MeanPeak>,
+    /// Memory in bytes (same scopes).
+    pub mem: Option<MeanPeak>,
+    /// Bit rate received from the camera(s), kbit/s.
+    pub kbps: Option<MeanPeak>,
+    /// Busy share of the graphics chip, percent (server only).
+    pub gpu: Option<MeanPeak>,
+    /// Processor of the whole machine, percent of all cores (server only).
+    pub host_cpu: Option<MeanPeak>,
+    /// Memory in use on the machine, bytes (server only).
+    pub host_mem: Option<MeanPeak>,
+    /// Analyses of the object recognition during the minute.
+    pub ai_count: u32,
+    /// Their total time, milliseconds.
+    pub ai_ms: f64,
+}
+
+impl UsageMinute {
+    /// The measures in the order of the columns of `usage_minutes`.
+    fn measures(&self) -> [Option<MeanPeak>; 6] {
+        [
+            self.cpu,
+            self.mem,
+            self.kbps,
+            self.gpu,
+            self.host_cpu,
+            self.host_mem,
+        ]
+    }
+}
+
+fn usage_from_row(r: &SqliteRow) -> Result<UsageMinute, DbError> {
+    let pair = |name: &str| -> Result<Option<MeanPeak>, DbError> {
+        let mean: Option<f64> = r.try_get(format!("{name}_mean").as_str())?;
+        let peak: Option<f64> = r.try_get(format!("{name}_peak").as_str())?;
+        Ok(mean.zip(peak).map(|(mean, peak)| MeanPeak { mean, peak }))
+    };
+    let count: i64 = r.try_get("ai_count")?;
+    Ok(UsageMinute {
+        minute_ms: r.try_get("minute_ms")?,
+        scope: r.try_get("scope")?,
+        cpu: pair("cpu")?,
+        mem: pair("mem")?,
+        kbps: pair("kbps")?,
+        gpu: pair("gpu")?,
+        host_cpu: pair("host_cpu")?,
+        host_mem: pair("host_mem")?,
+        ai_count: u32::try_from(count).unwrap_or(0),
+        ai_ms: r.try_get("ai_ms")?,
     })
 }
 
@@ -524,6 +704,84 @@ impl Database {
         Ok(EventDeletion::Deleted)
     }
 
+    /// How many events `selection` takes, finished and still going on.
+    pub async fn count_selected_events(
+        &self,
+        selection: &EventSelection,
+    ) -> Result<SelectedEvents, DbError> {
+        let p = SelectionParams::new(selection)?;
+        let sql = concat!(
+            "SELECT COALESCE(SUM(end_ms IS NOT NULL), 0), COALESCE(SUM(end_ms IS NULL), 0) \
+             FROM events WHERE ",
+            selection_where!()
+        );
+        let (finished, ongoing): (i64, i64) = bind_selection!(sqlx::query_as(sql), p)
+            .fetch_one(&self.pool)
+            .await?;
+        Ok(SelectedEvents {
+            finished: u64::try_from(finished).unwrap_or(0),
+            ongoing: u64::try_from(ongoing).unwrap_or(0),
+        })
+    }
+
+    /// Deletes the finished events of `selection` with their thumbnails, in
+    /// one transaction; the journeys they were in are renamed as with
+    /// [`Database::delete_event`]. How many were deleted.
+    pub async fn delete_selected_events(&self, selection: &EventSelection) -> Result<u64, DbError> {
+        let p = SelectionParams::new(selection)?;
+        let mut tx = self.pool.begin().await?;
+        let sql = concat!(
+            "SELECT id, thumbnail, journey FROM events WHERE end_ms IS NOT NULL AND ",
+            selection_where!()
+        );
+        let rows = bind_selection!(sqlx::query(sql), p)
+            .fetch_all(&mut *tx)
+            .await?;
+        let mut ids = Vec::with_capacity(rows.len());
+        let mut thumbnails = Vec::new();
+        let mut journeys = std::collections::BTreeSet::new();
+        for row in &rows {
+            ids.push(row.try_get::<i64, _>("id")?);
+            if let Some(t) = row.try_get::<Option<String>, _>("thumbnail")? {
+                thumbnails.push(t);
+            }
+            if let Some(j) = row.try_get::<Option<i64>, _>("journey")? {
+                journeys.insert(j);
+            }
+        }
+        let deleted =
+            sqlx::query("DELETE FROM events WHERE id IN (SELECT value FROM json_each(?))")
+                .bind(serde_json::to_string(&ids)?)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
+        for journey in journeys {
+            let left: Vec<i64> =
+                sqlx::query_scalar("SELECT id FROM events WHERE journey = ? ORDER BY start_ms, id")
+                    .bind(journey)
+                    .fetch_all(&mut *tx)
+                    .await?;
+            let named = (left.len() > 1).then(|| left[0]);
+            if named != Some(journey) {
+                sqlx::query("UPDATE events SET journey = ? WHERE journey = ?")
+                    .bind(named)
+                    .bind(journey)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+        }
+        tx.commit().await?;
+        let root = self.thumbnails.clone();
+        tokio::task::spawn_blocking(move || {
+            for t in thumbnails {
+                let _ = std::fs::remove_file(root.join(t));
+            }
+        })
+        .await
+        .map_err(std::io::Error::other)?;
+        Ok(deleted)
+    }
+
     /// Motion detection settings of every camera that has some.
     pub async fn motion_settings(&self) -> Result<HashMap<String, MotionSettings>, DbError> {
         let rows = sqlx::query("SELECT camera, settings FROM motion_settings")
@@ -942,14 +1200,23 @@ impl Database {
     }
 
     /// The activity log, newest first: at most `limit` lines, older than the
-    /// line `before` when given (to read the next page).
-    pub async fn audit(&self, before: Option<i64>, limit: u32) -> Result<Vec<AuditEntry>, DbError> {
+    /// line `before` when given (to read the next page), whose action starts
+    /// with `prefix` when given (`mcp:`).
+    pub async fn audit(
+        &self,
+        before: Option<i64>,
+        limit: u32,
+        prefix: Option<&str>,
+    ) -> Result<Vec<AuditEntry>, DbError> {
         let rows = sqlx::query(
             "SELECT id, at_ms, username, client, action, status FROM audit \
-             WHERE (?1 IS NULL OR id < ?1) ORDER BY id DESC LIMIT ?2",
+             WHERE (?1 IS NULL OR id < ?1) \
+             AND (?3 IS NULL OR substr(action, 1, length(?3)) = ?3) \
+             ORDER BY id DESC LIMIT ?2",
         )
         .bind(before)
         .bind(i64::from(limit))
+        .bind(prefix)
         .fetch_all(&self.pool)
         .await?;
         rows.iter()
@@ -1212,6 +1479,32 @@ impl Database {
         Ok(())
     }
 
+    /// Cameras left out of the overview.
+    pub async fn overview_hidden(&self) -> Result<Vec<String>, DbError> {
+        sqlx::query("SELECT camera FROM overview_hidden ORDER BY camera")
+            .fetch_all(&self.pool)
+            .await?
+            .iter()
+            .map(|r| r.try_get("camera").map_err(DbError::from))
+            .collect()
+    }
+
+    /// Replaces the cameras left out of the overview.
+    pub async fn set_overview_hidden(&self, cameras: &[String]) -> Result<(), DbError> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("DELETE FROM overview_hidden")
+            .execute(&mut *tx)
+            .await?;
+        for camera in cameras {
+            sqlx::query("INSERT OR IGNORE INTO overview_hidden (camera) VALUES (?)")
+                .bind(camera)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
     /// Settings of the video wall (JSON, as the API writes them), if chosen.
     pub async fn wall_settings(&self) -> Result<Option<String>, DbError> {
         Ok(
@@ -1385,6 +1678,31 @@ impl Database {
         rows.iter().map(segment_from_row).collect()
     }
 
+    /// The index summed per destination, camera and day (storage figures
+    /// without walking the files).
+    pub async fn segment_totals(&self) -> Result<Vec<SegmentTotal>, DbError> {
+        let rows = sqlx::query(
+            "SELECT destination, camera, day, COUNT(*) AS n, SUM(bytes) AS bytes,              MIN(start_ms) AS oldest, MAX(start_ms) AS newest              FROM segments GROUP BY destination, camera, day",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter()
+            .map(|r| {
+                let n: i64 = r.try_get("n")?;
+                let bytes: i64 = r.try_get("bytes")?;
+                Ok(SegmentTotal {
+                    destination: r.try_get("destination")?,
+                    camera: r.try_get("camera")?,
+                    day: r.try_get("day")?,
+                    segments: u64::try_from(n).unwrap_or(0),
+                    bytes: u64::try_from(bytes).unwrap_or(0),
+                    oldest_ms: r.try_get("oldest")?,
+                    newest_ms: r.try_get("newest")?,
+                })
+            })
+            .collect()
+    }
+
     /// Removes a segment from the index.
     pub async fn delete_segment(
         &self,
@@ -1417,6 +1735,45 @@ impl Database {
         Ok(removed)
     }
 
+    /// Stores the resource use of one minute (a row per scope; a minute
+    /// stored again replaces the earlier one).
+    pub async fn insert_usage(&self, rows: &[UsageMinute]) -> Result<(), DbError> {
+        const SQL: &str = "INSERT OR REPLACE INTO usage_minutes (minute_ms, scope,              cpu_mean, cpu_peak, mem_mean, mem_peak, kbps_mean, kbps_peak, gpu_mean, gpu_peak,              host_cpu_mean, host_cpu_peak, host_mem_mean, host_mem_peak, ai_count, ai_ms)              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+        let mut tx = self.pool.begin().await?;
+        for row in rows {
+            let mut q = sqlx::query(SQL).bind(row.minute_ms).bind(&row.scope);
+            for m in row.measures() {
+                q = q.bind(m.map(|m| m.mean)).bind(m.map(|m| m.peak));
+            }
+            q.bind(i64::from(row.ai_count))
+                .bind(row.ai_ms)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// The minutes of resource use from `from_ms` on, oldest first.
+    pub async fn usage_since(&self, from_ms: i64) -> Result<Vec<UsageMinute>, DbError> {
+        let rows = sqlx::query(
+            "SELECT * FROM usage_minutes WHERE minute_ms >= ? ORDER BY minute_ms, scope",
+        )
+        .bind(from_ms)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(usage_from_row).collect()
+    }
+
+    /// Forgets the resource use of the minutes before `before_ms`.
+    pub async fn delete_usage_before(&self, before_ms: i64) -> Result<u64, DbError> {
+        Ok(sqlx::query("DELETE FROM usage_minutes WHERE minute_ms < ?")
+            .bind(before_ms)
+            .execute(&self.pool)
+            .await?
+            .rows_affected())
+    }
+
     /// Closes the connections (pending writes are flushed).
     pub async fn close(&self) {
         self.pool.close().await;
@@ -1427,6 +1784,49 @@ impl Database {
 mod tests {
     use super::*;
     use rustnvr_core::MotionZone;
+
+    #[tokio::test]
+    async fn usage_minutes_round_trip() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let db = Database::open(dir.path()).await.expect("open");
+        let mp = |mean, peak| Some(MeanPeak { mean, peak });
+        let server = UsageMinute {
+            minute_ms: 60_000,
+            scope: String::new(),
+            cpu: mp(12.5, 40.0),
+            mem: mp(5e8, 6e8),
+            gpu: mp(3.0, 9.0),
+            host_cpu: mp(20.0, 55.0),
+            host_mem: mp(1e9, 1.2e9),
+            ..UsageMinute::default()
+        };
+        let garage = UsageMinute {
+            minute_ms: 60_000,
+            scope: "garage".into(),
+            cpu: mp(2.0, 4.5),
+            kbps: mp(2048.0, 3000.0),
+            ai_count: 3,
+            ai_ms: 540.0,
+            ..UsageMinute::default()
+        };
+        db.insert_usage(&[server.clone(), garage.clone()])
+            .await
+            .expect("insert");
+        // The same minute again replaces it.
+        let later = UsageMinute {
+            minute_ms: 120_000,
+            ..garage.clone()
+        };
+        db.insert_usage(std::slice::from_ref(&later))
+            .await
+            .expect("insert");
+        assert_eq!(
+            db.usage_since(0).await.expect("read"),
+            [server, garage, later.clone()]
+        );
+        assert_eq!(db.delete_usage_before(120_000).await.expect("purge"), 2);
+        assert_eq!(db.usage_since(0).await.expect("read"), [later]);
+    }
 
     fn cam(id: &str) -> CameraId {
         CameraId::new(id).expect("id")
@@ -1632,6 +2032,21 @@ mod tests {
                 .expect("q")
                 .is_empty()
         );
+        let mut totals = db.segment_totals().await.expect("totals");
+        totals.sort_by(|a, b| a.destination.cmp(&b.destination));
+        let total = |dest: &str, segments, bytes, newest_ms| SegmentTotal {
+            destination: dest.into(),
+            camera: "a".into(),
+            day: "2026-11-02".into(),
+            segments,
+            bytes,
+            oldest_ms: 0,
+            newest_ms,
+        };
+        assert_eq!(
+            totals,
+            vec![total("local", 2, 200, 60_000), total("nas", 1, 100, 0)]
+        );
         db.delete_segment("local", "a", "s2.mp4")
             .await
             .expect("delete");
@@ -1774,13 +2189,13 @@ mod tests {
                 .await
                 .expect("add");
         }
-        let page = db.audit(None, 3).await.expect("page");
+        let page = db.audit(None, 3, None).await.expect("page");
         assert_eq!(
             page.iter().map(|e| e.at_ms).collect::<Vec<_>>(),
             [40, 30, 20]
         );
         assert_eq!((page[2].username.as_deref(), page[2].status), (None, 401));
-        let next = db.audit(Some(page[2].id), 3).await.expect("next");
+        let next = db.audit(Some(page[2].id), 3, None).await.expect("next");
         assert_eq!(next.len(), 1);
         assert_eq!(
             (next[0].username.as_deref(), next[0].action.as_str()),
@@ -1789,7 +2204,7 @@ mod tests {
         // Older than 15 ms goes, then everything but the 2 most recent.
         assert_eq!(db.purge_audit(15, 100).await.expect("old"), 1);
         assert_eq!(db.purge_audit(0, 2).await.expect("many"), 1);
-        let left = db.audit(None, 10).await.expect("left");
+        let left = db.audit(None, 10, None).await.expect("left");
         assert_eq!(left.iter().map(|e| e.at_ms).collect::<Vec<_>>(), [40, 30]);
     }
 
@@ -1925,6 +2340,21 @@ mod tests {
         assert!(db.delete_bookmark(a.id).await.expect("delete"));
         assert!(!db.delete_bookmark(a.id).await.expect("again"));
         assert_eq!(db.bookmark(a.id).await.expect("get"), None);
+    }
+
+    #[tokio::test]
+    async fn overview_hidden_round_trip() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let db = Database::open(dir.path()).await.expect("open");
+        assert!(db.overview_hidden().await.expect("empty").is_empty());
+        let hidden = vec!["trackmix-zoom".to_owned(), "cave".to_owned()];
+        db.set_overview_hidden(&hidden).await.expect("set");
+        assert_eq!(
+            db.overview_hidden().await.expect("read"),
+            ["cave", "trackmix-zoom"]
+        );
+        db.set_overview_hidden(&[]).await.expect("clear");
+        assert!(db.overview_hidden().await.expect("read").is_empty());
     }
 
     #[tokio::test]
@@ -2110,6 +2540,163 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn deletes_a_selection_of_events() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let db = Database::open(dir.path()).await.expect("open");
+        /// Camera, kind, start, zones, recognized label.
+        type Spec = (
+            &'static str,
+            EventKind,
+            i64,
+            &'static [&'static str],
+            Option<&'static str>,
+        );
+        let specs: [Spec; 6] = [
+            ("garage", EventKind::Motion, 1_000, &["Allée"], None),
+            ("garage", EventKind::Motion, 2_000, &[], Some("person")),
+            ("garage", EventKind::Manual, 3_000, &[], None),
+            ("jardin", EventKind::Motion, 4_000, &[], None),
+            ("jardin", EventKind::Motion, 5_000, &[], Some("car")),
+            ("garage", EventKind::Motion, 50_000, &[], None),
+        ];
+        let mut ids = Vec::new();
+        for (camera, kind, start, zones, label) in specs {
+            let zones: Vec<String> = zones.iter().map(|z| (*z).to_owned()).collect();
+            let mut e = db
+                .start_event(&cam(camera), kind, start, 0.2, &zones)
+                .await
+                .expect("start");
+            e.end_ms = Some(start + 500);
+            db.update_event(&e).await.expect("end");
+            db.set_thumbnail(&e, b"\xff\xd8jpeg").await.expect("thumb");
+            if let Some(label) = label {
+                let object = DetectedObject {
+                    label: label.into(),
+                    score: 0.9,
+                    bbox: None,
+                    zone: None,
+                    plate: None,
+                    plate_owner: None,
+                };
+                db.set_objects(e.id, std::slice::from_ref(&object))
+                    .await
+                    .expect("objects");
+            }
+            ids.push(e.id);
+        }
+        // A journey across garage (deleted below) and jardin (kept).
+        db.set_journey(&[ids[0], ids[3], ids[4]], ids[0])
+            .await
+            .expect("join");
+        let ongoing = db
+            .start_event(&cam("garage"), EventKind::Motion, 6_000, 0.2, &[])
+            .await
+            .expect("ongoing");
+        let all = EventSelection {
+            from_ms: 0,
+            to_ms: 10_000,
+            ..EventSelection::default()
+        };
+        assert_eq!(
+            db.count_selected_events(&all).await.expect("count"),
+            SelectedEvents {
+                finished: 5,
+                ongoing: 1
+            }
+        );
+        let count = |s: EventSelection| {
+            let db = &db;
+            async move { db.count_selected_events(&s).await.expect("count").finished }
+        };
+        let garage = Some(cam("garage"));
+        assert_eq!(
+            count(EventSelection {
+                camera: garage.clone(),
+                ..all.clone()
+            })
+            .await,
+            3
+        );
+        assert_eq!(
+            count(EventSelection {
+                kind: Some(EventKind::Manual),
+                ..all.clone()
+            })
+            .await,
+            1
+        );
+        assert_eq!(
+            count(EventSelection {
+                objects: Some(vec!["car".into(), "dog".into()]),
+                ..all.clone()
+            })
+            .await,
+            1
+        );
+        assert_eq!(
+            count(EventSelection {
+                zones: Some(vec!["Allée".into()]),
+                ..all.clone()
+            })
+            .await,
+            1
+        );
+        assert_eq!(
+            count(EventSelection {
+                keep_recognized: true,
+                ..all.clone()
+            })
+            .await,
+            3
+        );
+        // Events ticked one by one: the ongoing one is never taken, an
+        // unknown id takes nothing, an empty list nothing at all.
+        assert_eq!(
+            count(EventSelection {
+                ids: Some(vec![ids[1], ids[4], ongoing.id, 999_999]),
+                ..all.clone()
+            })
+            .await,
+            2
+        );
+        assert_eq!(
+            count(EventSelection {
+                ids: Some(Vec::new()),
+                ..all.clone()
+            })
+            .await,
+            0
+        );
+
+        // Garage, nothing recognized, before 10 s: the zone event and the
+        // manual one; the person, the ongoing one and the later one stay.
+        let deleted = db
+            .delete_selected_events(&EventSelection {
+                camera: garage,
+                keep_recognized: true,
+                ..all.clone()
+            })
+            .await
+            .expect("delete");
+        assert_eq!(deleted, 2);
+        assert!(db.event(ids[0]).await.expect("get").is_none());
+        assert!(db.event(ids[2]).await.expect("get").is_none());
+        for kept in [ids[1], ids[3], ids[4], ids[5], ongoing.id] {
+            assert!(db.event(kept).await.expect("get").is_some(), "{kept}");
+        }
+        assert!(
+            !dir.path()
+                .join("thumbnails/garage")
+                .join(format!("{}.jpg", ids[0]))
+                .exists()
+        );
+        // The journey is named after the first event left.
+        let journey = db.journey_events(ids[3]).await.expect("journey");
+        assert_eq!(journey.len(), 2);
+        assert!(journey.iter().all(|e| e.journey == Some(ids[3])));
+    }
+
+    #[tokio::test]
     async fn motion_settings_round_trip() {
         let dir = tempfile::tempdir().expect("tmp");
         let db = Database::open(dir.path()).await.expect("open");
@@ -2128,9 +2715,13 @@ mod tests {
             schedule: Vec::new(),
             mute_notifications: false,
             timelapse: false,
+            timelapses: Vec::new(),
             camera_photo: false,
             camera_photo_width: 1920,
             no_picture_check: false,
+            ignore_specks: false,
+            objects_required: false,
+            drop_video_without_objects: false,
         };
         db.set_motion_settings(&cam("a"), &s).await.expect("set");
         db.set_motion_settings(&cam("a"), &s).await.expect("upsert");

@@ -230,6 +230,20 @@ pub trait NvrControl: Send + Sync {
         &self,
         hook: rustnvr_core::config::WebhookConfig,
     ) -> BoxFuture<'_, WebhookTestResult>;
+    /// Starts an event of `seconds` (1 to 3600) on `camera`, as the MQTT
+    /// command does; its identifier.
+    fn manual_event(
+        &self,
+        camera: String,
+        seconds: u32,
+    ) -> BoxFuture<'_, Result<i64, ControlError>>;
+    /// Settings of the MCP server in effect.
+    fn mcp(&self) -> BoxFuture<'_, rustnvr_core::config::McpConfig>;
+    /// Checks and stores (`mcp.ui.toml`) the settings of the MCP server.
+    fn set_mcp(
+        &self,
+        settings: rustnvr_core::config::McpConfig,
+    ) -> BoxFuture<'_, Result<(), ControlError>>;
     /// Checks the watched repository for a newer version now.
     fn check_updates(&self) -> BoxFuture<'_, crate::dto::UpdateStatus>;
     /// Makes the time-lapse of `camera` for the local `day` (`YYYY-MM-DD`)
@@ -242,6 +256,24 @@ pub trait NvrControl: Send + Sync {
     /// Stops the time-lapse of `camera` for `day` if it is waiting or being
     /// made; whether one was.
     fn stop_timelapse(&self, camera: String, day: String) -> BoxFuture<'_, bool>;
+    /// Makes the video `name` (a period, `crate::timelapse::period_name`) of
+    /// the time-lapse rule `rule` of `camera` now, in the background, from
+    /// the days of that period up to yesterday. Stopped with
+    /// [`Self::stop_timelapse`] and `crate::timelapse::rule_job`.
+    fn make_timelapse_rule(
+        &self,
+        camera: String,
+        rule: String,
+        name: String,
+    ) -> BoxFuture<'_, Result<(), ControlError>>;
+    /// Makes the video `name` of `camera` once with the settings of `rule`
+    /// (on demand, kept as `rustnvr_core::timelapse::ON_DEMAND_ID`).
+    fn make_timelapse_once(
+        &self,
+        camera: String,
+        rule: rustnvr_core::timelapse::TimelapseRule,
+        name: String,
+    ) -> BoxFuture<'_, Result<(), ControlError>>;
     /// Turns the check for new versions on or off (`updates.ui.toml`), then
     /// checks.
     fn set_updates(
@@ -274,6 +306,13 @@ pub trait NvrControl: Send + Sync {
         day: String,
         file: Option<String>,
     ) -> BoxFuture<'_, Result<usize, ControlError>>;
+    /// Counts the kept pictures of `selection`, and deletes them when
+    /// `delete` (`POST /ai/captures/delete` and its preview).
+    fn select_captures(
+        &self,
+        selection: CaptureSelection,
+        delete: bool,
+    ) -> BoxFuture<'_, Result<CapturesSelected, ControlError>>;
     /// Analyses again the kept pictures of `camera` on `day` (only `file`
     /// when given) with the current recognition settings.
     fn replay(
@@ -407,9 +446,32 @@ pub struct AiView {
     pub settings: AiConfig,
     /// Provider running (`onnx`, `deepstack_http`), if any.
     pub active: Option<String>,
-    /// Where its analyses run (`CPU`, `GPU`…): always `CPU` for the built-in
-    /// recognition, as last reported by CodeProject.AI, unknown otherwise.
+    /// Where its analyses run (`CPU`, `GPU`…): `CPU · ONNX Runtime`,
+    /// `CPU · tract` or `GPU Intel · OpenVINO` for the built-in recognition,
+    /// as last reported by CodeProject.AI, unknown otherwise.
     pub device: Option<String>,
+    /// The OpenVINO package (`id` `openvino`), so that the built-in
+    /// recognition computes on an Intel graphics chip; `None` when this
+    /// build cannot use it (no built-in recognition, not x86-64).
+    pub openvino: Option<AiModelView>,
+    /// The Intel graphics chip RustNVR sees, if any (built-in recognition
+    /// on x86-64 only).
+    pub intel_chip: Option<IntelChipView>,
+    /// The settings ask for the Intel graphics chip and it is installed,
+    /// but another library is loaded: it takes effect at the next start.
+    pub device_restart_needed: bool,
+    /// OpenVINO or Intel's driver was downloaded by an older RustNVR: it
+    /// works, and `POST /ai/models/openvino` fetches the newer versions.
+    pub openvino_update: bool,
+    /// The CUDA package (`id` `cuda`), so that the built-in recognition
+    /// computes on an NVIDIA card; `None` when this build cannot use it.
+    pub cuda: Option<AiModelView>,
+    /// The NVIDIA card RustNVR sees, if any (built-in recognition on x86-64
+    /// only).
+    pub nvidia_card: Option<NvidiaCardView>,
+    /// The CUDA package was downloaded by an older RustNVR:
+    /// `POST /ai/models/cuda` fetches the newer one.
+    pub cuda_update: bool,
     /// Why the configured provider is not running.
     pub error: Option<String>,
     /// Analyses of events that failed in a row while it runs (0 after a
@@ -464,6 +526,32 @@ pub struct WebhookTestResult {
     pub ms: u64,
     /// Why the call failed (no answer, error status).
     pub error: Option<String>,
+}
+
+/// An Intel graphics chip and its compute driver (`GET /api/v1/ai`).
+#[derive(Clone, Debug, Serialize)]
+pub struct IntelChipView {
+    /// PCI id, `8086:1912` (HD Graphics 530).
+    pub pci_id: String,
+    /// Branch of Intel's driver it needs: `legacy` (generations 8 to 11),
+    /// `current` (12 and later), `None` for a chip neither knows.
+    pub branch: Option<String>,
+    /// RustNVR may open its render node (`/dev/dri/renderD…`).
+    pub usable: bool,
+    /// Where its OpenCL driver comes from: `system` (installed on the
+    /// machine), `downloaded` (by RustNVR) or `missing`.
+    pub driver: String,
+    /// The OpenCL loader `libOpenCL.so.1` is installed.
+    pub opencl_loader: bool,
+}
+
+/// An NVIDIA card (`GET /api/v1/ai`).
+#[derive(Clone, Debug, Serialize)]
+pub struct NvidiaCardView {
+    /// Its devices (`/dev/nvidiactl`, `/dev/nvidia0`) are there.
+    pub usable: bool,
+    /// The driver's `libcuda.so.1` is found.
+    pub driver: bool,
 }
 
 /// A downloadable model (`GET /api/v1/ai`, `POST /api/v1/ai/models/{id}`).
@@ -660,6 +748,9 @@ pub struct MqttInput {
     pub discovery: bool,
     /// Home Assistant discovery prefix.
     pub discovery_prefix: String,
+    /// Event clips; absent keeps the current ones.
+    #[serde(default)]
+    pub clips: Option<rustnvr_core::config::EventClipConfig>,
 }
 
 /// MQTT settings and state shown by the interface. Never contains the password.
@@ -687,6 +778,8 @@ pub struct MqttView {
     pub discovery: bool,
     /// Home Assistant discovery prefix.
     pub discovery_prefix: String,
+    /// Event clips for Home Assistant and the JSON webhooks.
+    pub clips: rustnvr_core::config::EventClipConfig,
     /// Settings come from the web interface (`mqtt.ui.toml`) rather than `config.toml`.
     pub managed: bool,
     /// Connected to the broker.
@@ -853,6 +946,41 @@ pub struct CapturePicture {
     pub found: Vec<rustnvr_core::DetectedObject>,
     /// Labels that counted for the camera (objects, zones, line).
     pub kept: Vec<String>,
+}
+
+/// Kept pictures a bulk deletion takes (`POST /api/v1/ai/captures/delete`
+/// and `…/delete/preview`): those analysed in `[from_ms, to_ms)` matching
+/// every filter given.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CaptureSelection {
+    /// One camera (`null`: all of them).
+    #[serde(default)]
+    pub camera: Option<String>,
+    /// Analysed at or after (ms; default: the oldest).
+    #[serde(default)]
+    pub from_ms: Option<i64>,
+    /// Analysed before (ms; default: now).
+    #[serde(default)]
+    pub to_ms: Option<i64>,
+    /// `none`: nothing counted for the camera (the noise); `some`: something
+    /// did; `null`: both.
+    #[serde(default)]
+    pub kept: Option<String>,
+    /// Only the pictures where one of these labels counted.
+    #[serde(default)]
+    pub objects: Option<Vec<String>>,
+}
+
+/// What a bulk deletion of kept pictures found or did.
+#[derive(Clone, Copy, Debug, Default, Serialize)]
+pub struct CapturesSelected {
+    /// Pictures taken (deleted, or to be deleted for the preview).
+    pub count: usize,
+    /// Their size, `.json` included.
+    pub bytes: u64,
+    /// Whether they were deleted (`false` for the preview).
+    pub deleted: bool,
 }
 
 /// A kept picture analysed again (`POST /api/v1/ai/replay`).

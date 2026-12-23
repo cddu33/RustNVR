@@ -19,6 +19,7 @@ struct StoredFile<'a> {
 /// Writes `settings` to `path`.
 pub fn save(path: &Path, settings: &AiConfig) -> io::Result<()> {
     let body = toml::to_string(&StoredFile { ai: settings }).map_err(io::Error::other)?;
+    let body = rustnvr_core::sealed::seal_current(body).map_err(io::Error::other)?;
     let tmp = path.with_file_name(format!("{MANAGED_AI_FILE}.tmp"));
     let mut opts = OpenOptions::new();
     opts.write(true).create(true).truncate(true);
@@ -47,7 +48,7 @@ mod tests {
         let settings = AiConfig {
             provider: Some(AiProviderConfig::Onnx {
                 model: model.clone(),
-                accelerator: rustnvr_core::config::Accelerator::Openvino,
+                device: rustnvr_core::config::OnnxDevice::Cpu,
             }),
             min_score: 0.45,
             labels: vec!["person".into(), "car".into()],
