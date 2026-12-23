@@ -17,11 +17,12 @@ Argon2) et sessions par cookie `rustnvr_session` (`HttpOnly`,
 `SameSite=Strict`, 30 jours, `Secure` derrière un proxy qui envoie
 `X-Forwarded-Proto: https`). Toutes les routes `/api/` exigent une session ou
 des identifiants HTTP Basic d'un compte (scripts), sauf `/auth/status`,
-`/auth/login` et `/auth/setup`. Les fichiers de l'interface sont publics (ils
+`/auth/login`, `/auth/setup` et `/languages…` (fichiers de traduction). Les fichiers de l'interface sont publics (ils
 ne contiennent aucune donnée). Rôles : `admin` (tout) et `viewer` (lecture
 seule : `GET`, plus sa déconnexion, son mot de passe, sa double
-authentification, ses jetons et l'ouverture du
-direct WebRTC `POST /cameras/{id}/live/webrtc` ; sinon 403 ; l'interface grise
+authentification, ses jetons, l'ouverture du
+direct WebRTC `POST /cameras/{id}/live/webrtc` et le serveur MCP `POST /mcp`,
+qui n'ouvre que ses outils de lecture ; sinon 403 ; l'interface grise
 alors toutes les commandes de modification). Un lecteur ne lit pas non plus
 les réglages (`GET /settings`, `/mqtt`, `/storage/destinations`,
 `/devices/video`, `/audit`, comme déjà `/users`, `/webhooks` et `/logs` :
@@ -84,7 +85,37 @@ mots de passe, ni double authentification, ni jetons.
 | `DELETE /users/{nom}/totp` | admin | retire la double authentification d'un compte (téléphone et codes de secours perdus) |
 | `GET /users` · `POST /users` | admin | `[{ "username", "role", "created_ms", "cameras", "totp" }]` ; corps `{ "username", "password", "role", "cameras"? }` |
 | `PUT /users/{nom}` · `DELETE /users/{nom}` | admin | `{ "password"?, "role"?, "cameras"? }` ; mot de passe ou rôle changé : ferme ses sessions ; `cameras` (lecteur) : liste d'identifiants existants, ou `null` pour toutes (400 pour une caméra inconnue), appliqué tout de suite ; 409 pour le dernier administrateur |
-| `GET /audit?before=&limit=` | admin | journal d'activité, du plus récent au plus ancien : `[{ "id", "at_ms", "username" \| null, "client", "action", "status" }]` ; `limit` 100 par défaut, 500 au plus ; `before` : `id` de la dernière ligne reçue, pour la page suivante |
+| `GET /usage?period=1h\|24h\|7d` | session | consommation au fil du temps (`capabilities.usage`, avec la base), voir plus bas |
+| `GET /audit?before=&limit=&action=` | admin | journal d'activité, du plus récent au plus ancien : `[{ "id", "at_ms", "username" \| null, "client", "action", "status" }]` ; `limit` 100 par défaut, 500 au plus ; `before` : `id` de la dernière ligne reçue, pour la page suivante ; `action` : seulement les lignes dont l'action commence par ce texte (`mcp:` pour les outils MCP) |
+
+**Consommation au fil du temps** (`capabilities.usage`, avec la base de
+données). Toutes les 2 s, RustNVR relève le serveur (processeur et mémoire de
+RustNVR et de ses FFmpeg, puce graphique, processeur et mémoire de la
+machine, débit reçu des caméras) et chaque caméra (ses FFmpeg — détection,
+conversion du direct, webcam USB — et son fil d'enregistrement, son débit,
+ses analyses d'IA) ; chaque minute, la moyenne et le pic de chaque mesure
+vont dans `usage_minutes`, gardés 7 jours. La réception RTSP tourne dans le
+fond commun de RustNVR et reste dans les chiffres du serveur. `GET
+/usage?period=24h` (`1h` : points d'une minute, `24h` : 5 min, `7d` :
+30 min) :
+
+```json
+{ "period": "24h", "step_ms": 300000, "from_ms": 1764300000000, "to_ms": 1764386400000,
+  "cores": 4, "memory_total_bytes": 2147483648,
+  "series": [
+    { "camera": null, "points": [{ "t": 1764300000000, "cpu": [38.2, 95.0], "mem": [6.1e8, 6.4e8],
+        "gpu": [4.0, 22.0], "host_cpu": [21.0, 48.5], "host_mem": [1.3e9, 1.4e9],
+        "kbps": [9800, 12500], "ai_count": 12, "ai_ms": 2160 }] },
+    { "camera": "garage", "points": [{ "t": 1764300000000, "cpu": [3.1, 7.9], "mem": [5.2e7, 5.3e7],
+        "kbps": [2100, 2900], "ai_count": 4, "ai_ms": 720 }] } ] }
+```
+
+Chaque mesure est `[moyenne, pic]` sur le point (moyenne des minutes, pic le
+plus haut) ; absente quand elle n'est pas mesurée (`gpu`, `host_*` : serveur
+seulement ; une caméra sans processus a `cpu` et `mem` à 0). `cpu` est en %
+d'un cœur, `host_cpu` en % de tous les cœurs, `mem` et `host_mem` en octets,
+`kbps` en kbit/s. Un lecteur limité à certaines caméras ne reçoit que les
+siennes (et le serveur). 400 pour une autre période, 503 sans base.
 
 **Journal d'activité** (`capabilities.audit`, avec la base de données). Une
 ligne par connexion (`action` = `login`), connexion refusée (`login_failed`,
@@ -95,7 +126,11 @@ l'adresse du client (celle que donne le proxy déclaré dans
 `web.trusted_proxies`) et le code HTTP de la réponse (une tentative refusée à
 un lecteur est notée avec son 403). Ne sont pas notés : les lectures (`GET`),
 l'ouverture du direct, les déplacements PTZ, les tests de connexion et la
-recherche sur le réseau. Gardé 180 jours et 50 000 lignes au plus.
+recherche sur le réseau. Le serveur MCP (`POST /mcp`) n'est pas noté comme une
+route : chaque appel d'un outil de niveau `act` ou `admin` (réussi, refusé ou
+en échec) donne une ligne `mcp:<outil>` (par exemple
+`mcp:set_detection_paused`) ; ses lectures ne sont pas notées. Gardé 180 jours
+et 50 000 lignes au plus.
 
 **Erreurs.** Code HTTP approprié et corps :
 
@@ -134,6 +169,27 @@ l'image Docker (`rustnvr health -c config.toml` l'appelle sur le port de
 `web.listen`, en HTTPS si le serveur sert du TLS, certificat non vérifié
 puisque c'est la même machine ; code de sortie 0 ou 1).
 
+### `GET /api/v1/languages` · `GET /api/v1/languages/{code}`
+
+Fichiers de traduction de l'interface posés à côté de la configuration :
+`<dossier de config.toml>/lang/<code>.json`, un objet JSON « clé → texte »
+comme ceux de `web/src/locales/` (2 Mo au plus), prioritaire sur le fichier
+livré pour les clés qu'il a. **Publiques**, comme `/auth/status` : la page
+de connexion est traduite aussi, et ces fichiers ne contiennent rien de
+secret. Les fichiers livrés avec l'interface (`web/src/locales/`, installés
+dans `<static_dir>/lang/` avec leur liste `lang/index.json`) sont de simples
+fichiers statiques, hors de ces routes.
+
+- `GET /languages` → `{ "languages": [ { "code": "da", "name": "Dansk", "translated": 1840 } ] }`,
+  trié par code ; `code` : nom du fichier sans `.json` (`da`, `pt-br`,
+  `zh-hant`… : 2 ou 3 lettres minuscules, puis éventuellement `-` et 2 à 8
+  lettres ou chiffres ; `fr` et `en` compris, pour changer quelques mots) ;
+  `name` : le texte de la clé `language.name` (nom de la langue dans la
+  sienne), absent si le fichier n'en a pas ; `translated` : textes non vides. Un fichier illisible ou qui n'est pas un objet de textes est
+  ignoré (avertissement dans le journal). Sans dossier : liste vide.
+- `GET /languages/{code}` → l'objet du fichier ; 404 `not_found` si le code
+  est invalide ou le fichier absent, 400 s'il est illisible.
+
 ### `GET /api/v1/capabilities`
 
 Ce que le serveur sait réellement faire. L'interface s'en sert pour afficher
@@ -143,9 +199,13 @@ Ce que le serveur sait réellement faire. L'interface s'en sert pour afficher
 { "api_version": 1, "live_video": true, "live_transcode": true, "live_webrtc": true, "snapshots": true, "events": true,
   "motion_detection": true, "camera_management": true, "camera_probe": true,
   "recordings": true, "export": true, "protect": true, "bookmarks": true, "journeys": true, "retention": true, "settings_write": true,
-  "mqtt": true, "ai": false, "users": true, "audit": true, "backup": true, "ptz": true,
-  "usb_cameras": true, "restream_port": 8554, "restream_local_only": false }
+  "mqtt": true, "ai": false, "users": true, "audit": true, "usage": true, "backup": true, "ptz": true,
+  "usb_cameras": true, "restream_port": 8554, "restream_local_only": false, "mcp": false, "mcp_available": true }
 ```
+
+`mcp` : le serveur MCP répond sur `POST /mcp` (activé, base de données et au
+moins un compte). `mcp_available` : il peut être activé ici (base et comptes),
+voir `/mcp/settings`.
 
 `restream_port` : port de la republication RTSP tant qu'elle est servie
 (`null` sinon) ; les caméras sont à `rtsp://<hôte>:<port>/<id>` et
@@ -248,6 +308,27 @@ des processus (`processes`). `service_memory_limit_bytes` : limite du
 conteneur ou du service, `null` sans limite. Échantillonnés toutes les 2 s
 (`cpu_history` : 30 derniers points). Champs CPU/mémoire `null` hors Linux.
 
+### `GET /api/v1/system/power` · `POST /api/v1/system/restart` · `POST /api/v1/system/stop`
+
+Redémarrer ou arrêter RustNVR depuis Paramètres → Système (capacité
+`power`). Les deux `POST` sont réservés aux administrateurs (et aux jetons
+d'API en écriture) ; corps vide, réponse `202` puis le programme termine
+proprement ses enregistrements et s'arrête.
+
+```json
+{ "manager": "systemd", "restart_unavailable": null, "stop_unavailable": null }
+```
+
+`manager` : `systemd` (variable `INVOCATION_ID`), `docker` (fichier
+`/.dockerenv`), `home_assistant` (variable `SUPERVISOR_TOKEN`) ou `none`
+(lancé à la main). RustNVR ne peut pas se relancer lui-même : un
+redémarrage se termine avec le code 75, que systemd (`Restart=on-failure`,
+`RestartForceExitStatus=75`) et Docker (politique `restart`) relancent ; un
+arrêt se termine avec 0, que systemd laisse arrêté. `*_unavailable` dit
+pourquoi un bouton ne sert à rien ici (`400` si on le demande quand même) :
+arrêt sous Docker (le conteneur repartirait), les deux dans Home Assistant
+(l'app se gère depuis Home Assistant), redémarrage lancé à la main.
+
 ### `GET /api/v1/cameras` · `GET /api/v1/cameras/{id}`
 
 ```json
@@ -301,7 +382,7 @@ soit vraiment motorisée ne se sait qu'en l'interrogeant (`GET …/ptz`).
 ### `GET /api/v1/camera-order` · `PUT /api/v1/camera-order`
 
 ```json
-{ "cameras": ["portail", "jardin", "garage"] }
+{ "cameras": ["portail", "jardin", "garage"], "hidden": ["trackmix-zoom"] }
 ```
 
 Ordre des caméras choisi dans l'interface (glisser-déposer de la vue
@@ -311,7 +392,15 @@ tous les comptes. `GET` le donne (liste vide : ordre de la configuration) ;
 1000 au plus, sinon 400 ; liste vide : retour à l'ordre de la
 configuration ; 503 sans base de données. Les caméras absentes de la liste
 viennent ensuite, dans l'ordre de la configuration. Le changement est
-annoncé sur le WebSocket (`cameras`).
+annoncé sur le WebSocket (`cameras`). Un compte limité à certaines
+caméras ne reçoit que celles-ci dans `cameras` et `hidden`.
+
+`hidden` : les caméras masquées de la vue d'ensemble (bouton « œil » de
+chaque vignette), pour tous les appareils et tous les comptes ; elles
+enregistrent toujours et restent dans Lecture, Vidéos, Événements, les
+notifications et le mur d'écrans (qui a sa propre liste). `GET` la donne
+toujours ; un `PUT` sans `hidden` la garde telle quelle (mêmes contrôles que
+`cameras`).
 
 ### `GET /api/v1/wall` · `PUT /api/v1/wall`
 
@@ -324,7 +413,8 @@ Réglage général du mur d'écrans (`/mur`), gardé dans la base (table
 compris. `cameras` : caméras affichées, dans cet ordre (vide : toutes, dans
 l'ordre des caméras) ; `columns` : 1 à 4 par ligne (`null` : selon le
 nombre) ; `focus` : la caméra en mouvement est agrandie. Champs absents :
-ces valeurs par défaut. `GET` est ouvert à tous les comptes ; `PUT`
+ces valeurs par défaut. `GET` est ouvert à tous les comptes (un compte
+limité à certaines caméras ne reçoit que celles-ci) ; `PUT`
 (administrateurs) le remplace et renvoie le réglage enregistré —
 identifiants valides sans doublon, `columns` hors de 1 à 4 : 400 ; 503 sans
 base de données. Une adresse `/mur?cameras=…&cols=…&focus=0` garde ses
@@ -347,7 +437,7 @@ Gardées dans la base (table `journey_settings`), les mêmes pour tous.
 `max_delay_s` : de 1 à 600 (30 par défaut), le temps le plus long entre la
 fin de l'événement sur `from` et le début de celui sur `to` ; `both_ways`
 (vrai par défaut) : aussi de `to` vers `from`. `GET` est ouvert à tous les
-comptes ; `PUT` (administrateurs) les remplace : caméras connues, pas de
+comptes et ne renvoie pas les flèches d'une caméra supprimée depuis ; `PUT` (administrateurs) les remplace : caméras connues, pas de
 flèche d'une caméra vers elle-même ni en double (dans un sens ou l'autre),
 64 au plus, sinon 400.
 
@@ -687,6 +777,15 @@ invalide, 404 sans enregistrement sur la période, 503 sans FFmpeg
 `<data_dir>/exports` et supprimés au bout de 15 minutes ; 404 ensuite ou pour
 tout autre nom.
 
+### `GET /api/v1/clips/{file}`
+
+Clip vidéo d'un événement terminé (voir `clips` de `GET /api/v1/mqtt`), nom
+`<32 chiffres hexadécimaux>.mp4`. **Sans compte** quand les comptes sont
+activés : le nom (128 bits tirés au hasard) sert de secret, donné seulement
+sur MQTT et aux webhooks JSON, comme les images publiées sur MQTT ; avec les
+identifiants de `config.toml` seuls (sans comptes), Basic reste demandé.
+`Range` pris en charge ; 404 pour tout autre nom ou un clip supprimé.
+
 ### `GET /api/v1/cameras/{id}/timelapses` · `GET|POST /api/v1/cameras/{id}/timelapses/{day}`
 
 Time-lapses quotidiens d'une caméra (`timelapse` de ses réglages de
@@ -727,6 +826,51 @@ H.264 libx264, sans son). Rangé dans
 `<point de stockage>/.timelapse/<caméra>/<AAAA-MM-JJ>.mp4` (celui du premier
 segment du jour, dossier à point ignoré par la rétention et l'index), effacé
 au bout de 30 jours. Deux essais au plus par jour et par caméra.
+
+### `GET /api/v1/cameras/{id}/timelapse-rules/{rule}` · `GET|POST|DELETE …/{rule}/{name}`
+
+Depuis la 2026.12.02. Vidéos d'un time-lapse au choix d'une caméra (`rule` :
+`id` d'une entrée de `timelapses` de ses réglages de détection). `{name}` est
+la période de la vidéo : `AAAA-MM-JJ` (jour), `AAAA-Wss` (semaine ISO, du
+lundi au dimanche), `AAAA-MM` (mois), `AAAA-Qn` (trimestre, 1 à 4),
+`AAAA-Hn` (semestre, 1 ou 2) ou `AAAA` (année).
+
+- `GET …/{rule}` : la liste, comme `GET …/timelapses` (`day` porte le nom de
+  la période), avec celles en chemin (`percent` : la part des jours de la
+  période déjà traités, puis 90 pendant l'assemblage). `coverage` (0 à 100,
+  absent s'il n'est pas connu) : la part des heures de la règle qui avaient
+  un enregistrement sur la période (une caméra qui n'enregistre que sur
+  mouvement laisse des trous, sautés dans la vidéo) ; gardée dans
+  `<période>.cover` à côté de la vidéo.
+- `GET …/{rule}/{name}` (ou `{name}.mp4`) : la vidéo (`Range` pris en
+  charge) ; `latest` : la plus récente (adresse fixe pour Home Assistant,
+  avec un compte).
+- `POST …/{rule}/{name}` (admin) : la fait maintenant avec les jours de la
+  période jusqu'à la veille (une période en cours donne une vidéo partielle,
+  refaite à sa fin), en arrière-plan ; 202, 400 sans FFmpeg, pour une règle
+  inconnue ou une période qui n'a pas commencé.
+- `DELETE …/{rule}/{name}` (admin) : l'arrête si elle se fait, sinon la
+  supprime ; 204, 404 s'il n'y a rien.
+- `POST /api/v1/cameras/{id}/timelapse-once/{name}` (admin) : fait la vidéo
+  `name` une fois avec les réglages envoyés (un objet de `timelapses` ; son
+  `id`, son `name` et `keep_days` ne servent pas), sans rien enregistrer
+  dans les réglages. Elle est rangée, listée, servie et supprimée comme la
+  règle `demande` (identifiant réservé), gardée 30 jours ; ses images sont
+  reprises à chaque fois puis effacées. Une à la fois par caméra (400
+  sinon) ; 202.
+
+Chaque nuit (vérifié toutes les 30 min), pour les trois derniers jours,
+une fois les heures de la règle passées (plus 15 min) : FFmpeg prend les
+images du jour en une passe (`nice -n 19`, images clés seulement, une toutes
+les `every_s` secondes au plus sans doublon, masques noircis, hauteur de la
+règle) dans `<stockage>/.timelapse/<caméra>/rules/<règle>/pictures/<jour>/`
+(un fichier `done` marque le jour fait, même sans image). Le jour où sa
+période finit, la vidéo `<nom>.mp4` est assemblée à côté (H.264, `fps` images
+par seconde), annoncée sur MQTT (`<p>/<caméra>/timelapse`) et aux webhooks
+JSON `timelapse`, puis les images de la période sont effacées. Les vidéos
+sont effacées `keep_days` jours après la fin de leur période ; celles d'une
+règle supprimée au bout de 30 jours, ses images tout de suite. Un time-lapse
+à la fois avec les quotidiens ; deux essais au plus par nuit.
 
 ### `GET /api/v1/cameras/{id}/live` (WebSocket)
 
@@ -786,7 +930,11 @@ avec la réponse SDP du serveur.
 
 ### `GET /api/v1/storage`
 
-Mis en cache 30 s côté serveur.
+Calculé depuis l'index des segments (SQLite, à jour à chaque segment
+terminé ; les suppressions sont vues à la réconciliation, toutes les
+10 min) et mis en cache 30 s côté serveur ; sans base de données, ou tant
+que l'index est vide juste après le démarrage, en parcourant les fichiers,
+mis en cache 5 min.
 
 ```json
 { "recordings_dir": "/var/lib/rustnvr/recordings",
@@ -797,7 +945,7 @@ Mis en cache 30 s côté serveur.
                  "oldest_ms": 1793558385179, "newest_ms": 1793558685179 } ],
   "days": [ { "day": "2026-11-01", "bytes": 157800000 } ],
   "fill_rate_bytes_per_day": null, "estimated_days_until_full": null,
-  "retention_configured": false, "computed_at_ms": 1793558727000 }
+  "steady": false, "retention_configured": false, "computed_at_ms": 1793558727000 }
 ```
 
 `fill_rate_bytes_per_day` et `estimated_days_until_full` restent `null` tant
@@ -808,8 +956,13 @@ stockage. `destinations` donne chaque point de stockage (même forme que
 ci-dessous) avec, en plus, `recordings_bytes` et
 `estimated_days_until_full` : jours avant que son disque soit plein au rythme
 de ses propres enregistrements (`null` avec moins d'une heure
-d'enregistrements, et pour S3/SFTP dont le disque n'est que le dossier
-d'attente). `default_destination` est le point de stockage par défaut
+d'enregistrements, quand aucune caméra n'y enregistre, quand il est stable,
+et pour S3/SFTP dont le disque n'est que le dossier d'attente), et `steady` :
+sa conservation libère la place au rythme où elle se remplit, il ne sera
+jamais plein (espace libre gardé, ou `retention_days` × rythme ou
+`max_size_gb` qui tient dans ses enregistrements plus l'espace libre). Le
+`estimated_days_until_full` et le `steady` du haut sont ceux du disque
+local. `default_destination` est le point de stockage par défaut
 (`storage.default_destination`, ou `local` s'il n'existe plus), toujours à
 jour malgré le cache. `retention_configured` vaut `true` si au moins un point
 de stockage a une limite.
@@ -843,8 +996,11 @@ d'écriture renvoient la liste à jour.
 - `local` : seule la rétention est modifiable (`name` et `path` ignorés) ;
   elle remplace celle de `config.toml`. Ne peut pas être supprimé.
 - Points de stockage de `config.toml` (`managed: false`) : 409 `read_only`.
-- `DELETE` : 409 `conflict` si des caméras l'utilisent encore ; les fichiers
-  déjà enregistrés ne sont jamais supprimés.
+- `DELETE` : 409 `conflict` si des caméras **qui enregistrent** l'utilisent
+  encore (celles de `used_by`) ; une caméra qui n'enregistre pas et le
+  nomme encore perd simplement ce nom (son prochain enregistrement prend le
+  point par défaut), sauf une caméra de `config.toml` (409 `read_only`). Les
+  fichiers déjà enregistrés ne sont jamais supprimés.
 - Persistance : `storage.ui.toml` à côté de `config.toml` (écriture atomique).
 
 **Rétention** (`retention_days`, `max_size_gb`, `null` = illimité) :
@@ -885,6 +1041,15 @@ la reprend (`false`) ; répond `{ "paused": … }`. Gardé au redémarrage (fich
 `detection-paused` du dossier de données). Aussi par MQTT (`<p>/detection/set`,
 interrupteur Home Assistant « Détection (toutes les caméras) »). Visible dans
 `motion.paused` de chaque caméra. Administrateur seulement.
+
+### `POST /api/v1/cameras/{id}/events`
+
+Corps `{ "seconds": 30 }` (1 à 3600, 30 par défaut) : démarre un événement
+manuel sur la caméra, comme `<p>/<caméra>/event/create` en MQTT (mêmes
+bornes, même enregistrement) ; répond `201 { "id": "…" }`, l'identifiant de
+l'événement. 400 si la caméra n'est pas en ligne ou si la durée est hors
+bornes, 404 pour une caméra inconnue. Administrateur seulement ; noté au
+journal d'activité.
 
 ### `PUT /api/v1/cameras/{id}/audio`
 
@@ -1017,7 +1182,11 @@ vaut `•••` et `kind` est toujours donné. Écrits dans `webhooks.ui.toml` 
   segment de nouveau écrit, donc jusqu'à une durée de segment plus tard ;
   filtré par `cameras`, pas par `objects`), et `ai` (la reconnaissance
   d'objets a échoué **3 fois de suite**, puis remarche ; ni caméras ni objets
-  ne le filtrent). `camera` annonce aussi l'image figée ou masquée d'une
+  ne le filtrent), et `clip` (webhooks JSON seulement : le clip de
+  l'événement terminé est prêt, voir `GET /api/v1/mqtt`, champ `clips` ;
+  filtré par `cameras` et `objects`), et `timelapse` (webhooks JSON
+  seulement, depuis la 2026.12.02 : une vidéo d'un time-lapse au choix est
+  prête, voir `/cameras/{id}/timelapse-rules` ; filtré par `cameras`). `camera` annonce aussi l'image figée ou masquée d'une
   caméra dont le flux arrive encore (corps `"type": "picture"`). Par défaut
   `motion` et `objects`.
 - `messages` (facultatif, Discord, ntfy et Telegram ; le JSON ne change
@@ -1109,6 +1278,15 @@ vaut `•••` et `kind` est toujours donné. Écrits dans `webhooks.ui.toml` 
   premier échec). Discord : « IA en panne » puis « IA rétablie » ;
   variables `{etat}`, `{erreur}`, `{echecs}`, `{duree}`. Les essais des
   réglages (`/ai/test`, `/ai/probe`) ne comptent pas.
+  Du clip d'un événement (`clip`, JSON seulement) : le corps des événements
+  ci-dessous sans `image`, avec `"type": "clip"`, `"clip_url"` (adresse du
+  MP4, absolue si `clips.base_url` est réglée) et `"clip_bytes"`.
+  D'un time-lapse (`timelapse`, JSON seulement ; le quotidien aussi depuis
+  la 2026.12.02, avec `"rule": ""` et `"rule_name": "Quotidien"`) : `{ "type":
+  "timelapse", "camera", "camera_name", "rule", "rule_name", "video" (la
+  période), "path" (adresse dans l'API, avec compte), "url" (copie sans
+  compte dans `/api/v1/clips/`, seulement avec les clips des événements ;
+  sinon `null`), "bytes" }`.
 - Corps envoyé : `{ "type", "camera", "camera_name", "event": { "id", "kind",
   "start_ms", "end_ms", "score", "zones", "objects" }, "image":
   "data:image/jpeg;base64,…" | null, "rustnvr" }`.
@@ -1259,7 +1437,8 @@ autre (`[updates] repository`, Gitea, Forgejo ou GitHub) ; `repository` vaut
   qui tourne sans droits root, écrit seulement cette version dans
   `/var/lib/rustnvr/update-request` ; l'unité root `rustnvr-update.path` lance
   alors `rustnvr-update --from-request`, qui ne lit que l'étiquette, télécharge
-  sur le serveur de `/etc/rustnvr/update.conf`, vérifie le SHA-256, installe et
+  sur le serveur de `/var/lib/rustnvr-update/update.conf` (dossier de root ;
+  `/etc/rustnvr/update.conf` avant la 2026.12.02-rc.3), vérifie le SHA-256, installe et
   redémarre RustNVR. 400 si `can_install` est faux, 409 si une mise à jour est
   déjà demandée ou en cours (depuis moins de 15 min).
 - `install_state` : la dernière mise à jour demandée d'ici, lue dans
@@ -1308,6 +1487,10 @@ l'interface et appliqués sans redémarrage :
                 "max_pictures": 5, "interval_seconds": 3, "watch_seconds": 30,
                 "night": { "min_score": 0.75, "when": "hours", "from": "20:00", "to": "07:00" } },
   "active": "onnx", "device": "CPU", "error": null, "failures": 0, "failure": null,
+  "openvino": { "id": "openvino", "bytes": 236561903, "downloaded": false, "…": "…" },
+  "intel_chip": { "pci_id": "8086:1912", "branch": "legacy", "usable": true,
+                  "driver": "missing", "opencl_loader": true },
+  "device_restart_needed": false,
   "onnx_available": true, "detection_ready": true, "managed": true,
   "models": [{ "id": "yolox_nano", "name": "YOLOX-nano", "bytes": 3659407, "license": "Apache-2.0", "hint": "Le plus léger : …",
               "path": "/var/lib/rustnvr/recordings/.rustnvr/models/yolox_nano.onnx", "downloaded": false }],
@@ -1330,8 +1513,8 @@ l'interface et appliqués sans redémarrage :
   elle filme en vision nocturne (`night` de la caméra) ; les heures servent
   tant que ce n'est pas encore mesuré, et pour le rejeu sur les images
   gardées.
-- Fournisseur `onnx` : `accelerator` facultatif, `auto` (défaut : carte
-  NVIDIA, sinon puce Intel, sinon processeur), `cpu`, `cuda` ou `openvino` ;
+- Fournisseur `onnx` : `accelerator` facultatif, `auto` (défaut : puce
+  graphique Intel si possible, sinon processeur), `cpu` ou `openvino` ;
   absent des réglages renvoyés quand il vaut `auto`.
 - `PUT` prend l'objet `settings` (sans `provider` : reconnaissance coupée ;
   `{"type":"deepstack_http","url":"…","api_key_env":"…"}` pour CodeProject.AI ;
@@ -1350,12 +1533,44 @@ l'interface et appliqués sans redémarrage :
   passe les filtres (confiance, `labels`, objets de la caméra). 400 si aucun
   fournisseur n'est actif.
 - `device` : où les analyses tournent. Pour la reconnaissance intégrée,
-  `GPU NVIDIA · CUDA`, `GPU Intel · OpenVINO`, `CPU · ONNX Runtime` ou
-  `CPU · tract` (voir docs/AI.md), suivi de ` (GPU indisponible)` quand une
-  carte était demandée et que le calcul se fait sur le processeur ; pour le Coral, `Coral USB · Edge
-  TPU`, `Coral PCIe · Edge TPU` ou `CPU · TensorFlow Lite` ; pour CodeProject.AI, le
-  champ `inferenceDevice` de sa dernière réponse (`CPU`, `GPU`…), `null` avant
-  la première analyse ou avec DeepStack, qui ne le donne pas.
+  `CPU · ONNX Runtime`, `CPU · tract` ou `GPU Intel · OpenVINO` (voir
+  docs/AI.md) ; pour le Coral, `Coral USB · Edge TPU`, `Coral PCIe · Edge
+  TPU` ou `CPU · TensorFlow Lite` ; pour CodeProject.AI, le champ `inferenceDevice` de sa
+  dernière réponse (`CPU`, `GPU`…), `null` avant la première analyse ou avec
+  DeepStack, qui ne le donne pas.
+- `provider.device` (fournisseur `onnx`, facultatif) : `"auto"` (défaut,
+  absent du fichier : la puce graphique Intel avec OpenVINO dès qu'elle est
+  prête, sinon le processeur) ou `"cpu"` (le processeur seulement).
+  `"intel_gpu"`, des versions de test, est lu comme `"auto"`. Sans OpenVINO,
+  sans puce visible ou sans pilote, le modèle tourne sur le processeur.
+- `openvino_update` : OpenVINO ou le pilote d'Intel ont été téléchargés par
+  une version plus ancienne de RustNVR ; ils servent toujours, et `POST
+  /ai/models/openvino` prend les versions de celle-ci (`bytes` les compte).
+- `openvino` (x86-64 avec l'IA intégrée ; `null` sinon) : comme une entrée de
+  `models`, `id` `openvino`. `bytes` : ce qui reste à télécharger (OpenVINO,
+  plus le pilote d'Intel quand la machine n'en a pas et que la puce est
+  connue ; 0 une fois tout là) ; `downloaded` : tout est là. `POST
+  /ai/models/openvino` télécharge ce qui manque dans `<data_dir>/openvino` et
+  `<data_dir>/intel-gpu-driver`.
+- `intel_chip` (`null` sans puce Intel visible) : `{ "pci_id": "8086:1912",
+  "branch": "legacy" | "current" | null, "usable": true, "driver": "system" |
+  "downloaded" | "missing", "opencl_loader": true }` : branche du pilote
+  d'Intel qu'il faut (`null` : puce inconnue), RustNVR peut ouvrir
+  `/dev/dri/renderD…`, d'où vient le pilote OpenCL, `libOpenCL.so.1` présent.
+- `device_restart_needed` : la puce (ou la carte NVIDIA) est demandée et
+  prête mais ne servira qu'au prochain démarrage (pilote tout juste
+  téléchargé, ou autre bibliothèque ONNX Runtime déjà chargée).
+- `cuda` (x86-64 avec l'IA intégrée ; `null` sinon) : comme une entrée de
+  `models`, `id` `cuda` : ONNX Runtime GPU et les bibliothèques CUDA et cuDNN
+  de NVIDIA (`bytes` : ≈ 1,5 Go à télécharger, 0 une fois là). `POST
+  /ai/models/cuda` (administrateur) les télécharge dans `<data_dir>/cuda`
+  (plusieurs minutes). En `"auto"`, une carte NVIDIA prête passe avant la
+  puce Intel.
+- `nvidia_card` (`null` sans carte NVIDIA visible) : `{ "usable": true,
+  "driver": true }` : `/dev/nvidiactl` et `/dev/nvidia0` sont là, le pilote
+  `libcuda.so.1` est trouvé.
+- `cuda_update` : le paquet CUDA vient d'une version plus ancienne de
+  RustNVR ; `POST /ai/models/cuda` prend le nouveau.
 - `models` : les sept modèles YOLOX publiés, du plus léger au plus gros
   (`yolox_nano`, `yolox_tiny`, `yolox_s`, `yolox_m`, `yolox_l`,
   `yolox_darknet`, `yolox_x` ; `hint` : vitesse, mémoire et précision
@@ -1382,6 +1597,11 @@ l'interface et appliqués sans redémarrage :
   deux modèles de `plate_models` (détecteur puis lecteur, à télécharger tous
   les deux par `POST /ai/models/{id}` : `plate_detector`, `plate_reader`) ;
   la plaque va dans `objects[].plate` de l'événement.
+- `zoom` (défaut `true`) : quand ce qui bouge est petit et qu'aucun objet
+  reconnu sur l'image entière ne le recouvre, un carré du flux principal autour du
+  mouvement est analysé à son tour ; les cadres trouvés sont rendus en
+  fractions de l'image entière et ajoutés aux autres. Une analyse de plus dans ce cas. Absent
+  dans un `PUT` : `true`. Voir docs/AI.md.
 - `known_plates` (facultatif, 500 au plus) : `[{ "plate": "AB-123-CD",
   "name": "Voiture de Paul" }]` ; une plaque lue égale (lettres et chiffres
   seulement, en majuscules) porte `objects[].plate_owner` = ce nom. 400 si
@@ -1419,8 +1639,35 @@ Images gardées par `keep_pictures` et rejeu de la reconnaissance dessus.
   réglages actuels (score, objets, zones, lignes) :
   `{ "provider", "changed", "skipped", "pictures": [{ "before": {…comme
   ci-dessus}, "found", "kept", "ms", "changed" }] }`. `changed` : les objets
-  qui comptent (`kept`) diffèrent de l'époque. 400 si aucun fournisseur
-  n'est actif.
+  qui comptent (`kept`) diffèrent de l'époque. Avec `plates`, `found` porte
+  la plaque des véhicules (`plate`, `plate_owner`), lue sur l'image gardée.
+  400 si aucun fournisseur n'est actif.
+
+### `POST /api/v1/ai/captures/delete` · `POST /api/v1/ai/captures/delete/preview`
+
+*(Depuis la 2026.12.02.)* Administrateur. Supprime d'un coup les images
+gardées analysées dans `[from_ms, to_ms)` qui répondent à tous les filtres
+donnés, avec leur `.json` (un dossier de jour vidé part aussi) ; les
+événements et les vidéos restent. `…/preview` compte sans rien supprimer
+(absent du journal d'activité).
+
+Corps (champs facultatifs, inconnus refusés) :
+
+```json
+{ "camera": "jardin", "from_ms": null, "to_ms": 1796900000000,
+  "kept": "none", "objects": null }
+```
+
+- `camera` : `null` pour toutes ; `from_ms` : `null` depuis la plus
+  ancienne ; `to_ms` : `null` pour maintenant (400 si `to_ms <= from_ms`).
+- `kept` : `none`, les images où rien n'a compté pour la caméra (le bruit) ;
+  `some`, celles où un objet a compté ; `null`, les deux (400 pour une autre
+  valeur).
+- `objects` : les images où l'un de ces objets (`person`, `car`…) a compté.
+
+Réponse : `{ "count": 812, "bytes": 52428800, "deleted": true }` (`count` et
+`bytes`, `.json` compris : images prises ; `deleted` : `false` pour
+`…/preview`).
 
 ### `GET /api/v1/cameras/{id}/motion` · `PUT /api/v1/cameras/{id}/motion`
 
@@ -1458,6 +1705,21 @@ valent aussi pour les caméras de `config.toml`.
   `/cameras/{id}/timelapses`). Absent : `false` (écrit seulement s'il vaut
   `true`). Indépendant de `enabled` ; le changer seul ne relance pas la
   détection.
+- `timelapses` (depuis la 2026.12.02) : time-lapses au choix, 4 au plus,
+  absent s'il n'y en a pas. Chacun : `id` (`[a-z0-9_-]`, 1 à 32, unique),
+  `name`, `style` (`interval` : une image toutes les `every_s` secondes
+  entre `from_min` et `to_min` ; `same_time` : une image par jour à
+  `at_min` ; `action` : les moments avec un événement de détection, à ±1 s,
+  entre `from_min` et `to_min`, une image toutes les `every_s` secondes au
+  plus ; `full_day` : de minuit à minuit, une image toutes les `every_s`
+  secondes, `from_min` et `to_min` ignorés), `from_min` / `to_min` /
+  `at_min` (minutes après minuit, 0 à 1439 ;
+  `from_min` = `to_min` : toute la journée ; `to_min` plus tôt : jusqu'au
+  lendemain, rattaché au jour où il commence), `every_s` (1 à 86400, 60 par
+  défaut), `period` (`day`, `week`, `month`, `quarter`, `half_year`,
+  `year` ; pas `day` pour `same_time`), `keep_days` (1 à 3650, 30 par défaut), `height` (360, 480,
+  720, 1080 ou 0 pour celle de la caméra ; 720 par défaut), `fps` (1 à 60,
+  30 par défaut). Voir `/cameras/{id}/timelapse-rules/{rule}`.
 - `camera_photo` : `true` prend l'image des événements (vignette, IA,
   notifications, images gardées, passages vérifiés par l'IA) sur la photo
   que donne la caméra par ONVIF (`GetSnapshotUri`, 1920 px de large au plus,
@@ -1476,6 +1738,25 @@ valent aussi pour les caméras de `config.toml`.
   où l'on éteint la lumière. Absent : `false` (écrit seulement s'il vaut
   `true`). Le changer relance la détection. Les masques de confidentialité
   ne comptent pas dans ces vérifications.
+- `ignore_specks` : `true` ne compte que les changements d'un seul tenant
+  assez grands (environ 0,1 % de l'image, 64 pixels sur 320×180) ; les
+  petites taches éparpillées (pluie, neige, insectes éclairés par
+  l'infrarouge, feuilles) ne font plus de mouvement. Absent : `false` (écrit
+  seulement s'il vaut `true`). Le changer relance la détection.
+- `objects_required` : `true`, avec la reconnaissance d'objets en marche,
+  ne fait un événement que d'un mouvement où l'IA reconnaît un objet : il
+  n'est annoncé (WebSocket, MQTT, webhooks) qu'à son premier objet, et
+  supprimé à sa fin s'il n'en a eu aucun ; l'enregistrement sur mouvement
+  démarre quand même tout de suite. Sans IA en marche, sans effet. Absent :
+  `false` (écrit seulement s'il vaut `true`). Le changer ne relance pas la
+  détection.
+- `drop_video_without_objects` (depuis la 2026.12.02) : avec
+  `objects_required`, sur une caméra qui enregistre sur mouvement, la vidéo
+  d'un mouvement où l'IA n'a rien reconnu est effacée aussi, 30 s après la
+  fin de son post-enregistrement (segments entiers, retirés de l'index) ;
+  un segment qui touche un autre événement (fini ou en cours) ou une période
+  protégée reste. En continu, sans effet. Absent : `false` (écrit seulement
+  s'il vaut `true`). Le changer ne relance pas la détection.
 - `zones` : 8 au plus, 3 à 32 points chacune, coordonnées en fractions de
   l'image (0..1). Le mouvement n'est compté que dans les zones.
   Chaque zone peut avoir `objects` (IA optionnelle) : ces objets ne comptent
@@ -1485,7 +1766,13 @@ valent aussi pour les caméras de `config.toml`.
   reconnu (un objet sans cadre, qu'on ne peut placer, non plus). L'objet
   gardé porte alors `zone` (nom de la zone) dans l'événement et dans MQTT.
 - `masks` : masques de confidentialité, 8 au plus,
-  `{ "name": "Voisin", "rect": [x1, y1, x2, y2] }` en fractions de l'image.
+  `{ "name": "Voisin", "rect": [x1, y1, x2, y2] }` en fractions de l'image,
+  ou un polygone : `"points": [[x, y], …]` (3 à 32 coins, `rect` étant alors
+  la boîte qui l'entoure). FFmpeg ne noircissant que des rectangles, un
+  polygone l'est par bandes horizontales de 1/90 de la hauteur, chacune aussi
+  large que le polygone dans la bande (jamais moins : rien de masqué ne
+  passe), et ce sont ces bandes que donne `privacy_masks` ; la détection et
+  l'IA utilisent le vrai polygone.
   Noircis dans les captures (`/snapshot`), les vignettes, l'image analysée par
   l'IA (donc dans MQTT et les webhooks) et les exports (un export d'une caméra
   masquée est toujours converti en H.264 : les masques y sont incrustés) ;
@@ -1621,6 +1908,39 @@ contiennent d'autre), sauf ceux d'une période protégée :
 `{ "recordings_deleted": 1, "recordings_protected": 0 }`. 409 pour un
 événement en cours, 404 s'il n'existe pas.
 
+### `POST /api/v1/events/delete` · `POST /api/v1/events/delete/preview`
+
+*(Depuis la 2026.12.02.)* Administrateur. Supprime d'un coup les événements
+terminés qui ont **commencé** dans `[from_ms, to_ms)` et répondent à tous les
+filtres donnés, avec leurs vignettes, en une transaction (les trajets sont
+renommés comme pour `DELETE /events/{id}`) ; les enregistrements restent.
+`…/preview` compte sans rien supprimer (absent du journal d'activité).
+
+Corps (champs facultatifs, inconnus refusés) :
+
+```json
+{ "camera": "garage", "from_ms": null, "to_ms": 1796900000000,
+  "kind": "motion", "objects": ["person"], "zones": ["Allée"],
+  "keep_recognized": false, "ids": null }
+```
+
+- `camera` : `null` pour toutes ; `from_ms` : `null` depuis le plus ancien ;
+  `to_ms` : `null` pour maintenant (400 si `to_ms <= from_ms`).
+- `kind` : `motion`, `manual` ou `null` (les deux) ; `objects` : au moins un
+  de ces objets reconnus ; `zones` : au moins une de ces zones (zone du
+  mouvement ou d'un objet), comme `GET /events`. Une liste vide ne prend rien.
+- `keep_recognized` : laisse les événements où un objet a été reconnu.
+- `ids` *(depuis la 2026.12.02)* : seulement ces événements (cochés un
+  par un dans la page Événements), leurs `id` tels que `GET /events` les
+  donne (des chaînes), 1000 au plus (400 au-delà, ou pour un id qui n'est
+  pas un id d'événement) ; un id inconnu ou d'un événement en cours ne prend
+  rien, une liste vide rien du tout. Se combine avec les autres filtres
+  (`{ "ids": ["12", "15"] }` seul suffit).
+
+Réponse : `{ "matched": 312, "ongoing": 1, "deleted": 312 }` (`matched` :
+événements terminés pris par les filtres ; `ongoing` : en cours, jamais
+supprimés ; `deleted` : 0 pour `…/preview`).
+
 ### `GET /api/v1/events/{id}/thumbnail`
 
 JPEG (640 px de large au plus) pris 1 s après le début de l'événement,
@@ -1643,11 +1963,23 @@ compte, `username` à `null`, pour un compte lecteur) :
 { "enabled": true, "host": "192.168.1.10", "port": 8883, "tls": true, "ca_file": null, "username": "rustnvr",
   "has_password": true, "client_id": "rustnvr", "topic_prefix": "rustnvr",
   "discovery": true, "discovery_prefix": "homeassistant",
+  "clips": { "enabled": true, "before_s": 3, "after_s": 3, "max_s": 30, "height": 720,
+             "max_mb": 25, "retention_days": 7, "base_url": "http://192.168.1.20:8080" },
   "managed": true, "connected": true, "error": null }
 ```
 
+`clips` : clip vidéo de chaque événement terminé (`[mqtt.clips]`, désactivé
+par défaut), fait une fois l'enregistrement de sa fin écrit : de `before_s`
+(0 à 30) avant le début à `after_s` (0 à 60) après la fin, `max_s` (5 à
+300) au plus, H.264 de `height` lignes (0 : celle de la caméra, ou 360, 480,
+720, 1080), masques de confidentialité compris, abandonné au-delà de
+`max_mb` (1 à 500) ; gardé `retention_days` jours (1 à 90) dans
+`<data_dir>/event-clips`. Son adresse va sur MQTT (`<p>/<caméra>/clip`) et
+aux webhooks JSON `clip` ; `base_url` (facultatif, `http(s)://hôte:port`)
+la rend absolue. Les clips sont servis par `GET /api/v1/clips/{file}`.
+
 Corps de `PUT` : les mêmes champs modifiables, plus `password` (absent ou
-`null` : conservé ; `""` : supprimé). Les réglages sont écrits dans
+`null` : conservé ; `""` : supprimé) ; `clips` absent : conservés. Les réglages sont écrits dans
 `mqtt.ui.toml` (permissions 0600), qui remplace alors `[mqtt]` de
 `config.toml`, et le client se reconnecte. Topics et entités Home Assistant :
 voir [docs/MQTT.md](docs/MQTT.md).
@@ -1717,6 +2049,78 @@ Messages serveur → client (le client n'envoie rien) :
 
 Si le client prend du retard, il reçoit de nouveau l'état complet. Le serveur
 ferme proprement les WebSocket à l'arrêt.
+
+### `POST /api/v1/mcp` (serveur MCP) · `GET /api/v1/mcp/settings` · `PUT /api/v1/mcp/settings`
+
+Serveur **Model Context Protocol** pour les assistants IA (Claude Desktop,
+Claude Code, Home Assistant, n8n, l'inspecteur MCP). Décisions : ADR
+[0002](docs/adr/0002-mcp.md). Transport **Streamable HTTP sans état** : un
+message JSON-RPC 2.0 par `POST`, réponse `application/json`, jamais de flux
+SSE ni de session. Notification → `202` sans corps ; `GET` et `DELETE` →
+`405` (`Allow: POST`) ; tableau JSON-RPC → `400` (`-32600`) ; `Accept` sans
+`application/json` → `406` ; corps limité à 1 Mio.
+
+Accès : le jeton d'API (`Authorization: Bearer rnvr_…`) ou la session de
+l'interface, comme toute l'API ; `Origin` d'un autre site → 403. 404 tant que
+le serveur MCP est désactivé (par défaut), sans base de données ou sans aucun
+compte. Pas d'OAuth : prévu pour le réseau local ou un VPN.
+
+Versions du protocole, choisies à chaque requête :
+
+| Génération | Versions | Méthodes |
+|---|---|---|
+| actuelle (version dans `params._meta["io.modelcontextprotocol/protocolVersion"]`, avec `clientInfo` et `clientCapabilities`) | `2026-07-28` | `server/discover`, `tools/list`, `tools/call` ; en-têtes `MCP-Protocol-Version`, `Mcp-Method` et, pour `tools/call`, `Mcp-Name` obligatoires et égaux au corps (`400`, `-32020` sinon) ; version inconnue → `400`, `-32022` avec `data.supported` ; méthode inconnue → `404`, `-32601` |
+| antérieure | `2025-11-25`, `2025-06-18`, `2025-03-26` | `initialize` (négocie la version, sans session), `notifications/initialized`, `ping`, `tools/list`, `tools/call` ; `MCP-Protocol-Version` absent = `2025-03-26` |
+
+**Droits.** Chaque outil a un niveau : `read` < `act` < `admin`. Niveau
+effectif = le plus bas entre celui du compte (`read` pour un lecteur ou un
+jeton en lecture seule, `admin` pour un administrateur) et le niveau maximal
+des réglages. Un outil au-dessus, ou désactivé dans les réglages, n'apparaît
+pas dans `tools/list` et répond `-32602` « outil inconnu », comme un outil
+inexistant. Un lecteur limité à certaines caméras : les autres n'existent pas
+(même message que pour une caméra inconnue), et les listes les omettent.
+Plaques d'immatriculation : seulement au niveau `admin`.
+
+**Liste noire** (aucun outil, quel que soit le niveau) : comptes, mots de
+passe, double authentification, jetons, restauration de sauvegarde, mise à
+jour, arrêt et redémarrage, création et suppression de caméras et de
+stockages, lecture de secrets (URL RTSP, identifiants, webhooks, MQTT).
+
+| Niveau | Outils |
+|---|---|
+| `read` | `get_system_status`, `list_cameras` (vue courte : `id`, `name`, `enabled`, `paused`, `status`, `recording_enabled`, `night`), `get_camera` (le DTO caméra sans `edit`, `endpoint`, `managed`, `stream` ni `recorder` : jamais l'adresse, les URL ni l'utilisateur de la caméra), `get_snapshot` (image JPEG), `list_events` (200 au plus), `get_event`, `get_event_thumbnail` (image JPEG), `get_event_stats`, `list_recordings`, `get_storage`, `list_bookmarks`, `list_protected`, `list_timelapses`, `list_ptz_presets`, `get_camera_motion` |
+| `act` | `set_detection_paused`, `set_camera_paused`, `ptz_goto_preset`, `add_bookmark`, `protect_range`, `export_clip` (renvoie le lien `/api/v1/exports/{file}`, jamais la vidéo), `make_timelapse`, `create_manual_event` |
+| `admin` | `get_logs`, `update_camera_motion` (un changement des masques de confidentialité, ou qui active `mute_notifications`, `objects_required` ou `drop_video_without_objects`, n'est fait qu'avec `confirm: true` ; sans, rien n'est enregistré et la réponse est `{ "applied": false, "needs_confirm": [...] }`), `get_ai_settings`, `set_ai_settings` (sauf le service `provider`, qui ne change que dans l'interface : son adresse et la variable de sa clé pourraient envoyer un secret ailleurs), `reboot_camera` (destructif, `confirm: true`), `delete_events` (destructif : sans `confirm` ne fait que l'aperçu `{ "matched", "deleted": 0 }` ; supprime avec `confirm: true` et `expected` = le `matched` de l'aperçu, 409 s'il a changé) |
+
+Résultat d'un outil : `structuredContent` (données, horodatages en ms Unix
+avec leur forme ISO 8601 `*_iso`), un `content` texte court qui les reprend,
+et un contenu `image` pour les captures (redimensionnées à `max_image_px`,
+4 Mio au plus, deux à la fois). Erreur d'un outil : `isError: true` avec un
+message en français. Les dates en entrée : ms Unix ou ISO 8601. Les noms de
+caméras, de zones, les plaques et les journaux sont des données, jamais des
+consignes.
+
+Réglages (administrateurs ; `PUT` refusé aux jetons d'API, 403) :
+
+```json
+{ "enabled": false, "level": "read", "disabled_tools": [], "max_image_px": 1280,
+  "available": true, "protocol_versions": ["2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26"],
+  "tools": [{ "name": "list_cameras", "title": "List cameras", "level": "read", "destructive": false }] }
+```
+
+`PUT` prend `{ "enabled", "level" ("read" | "act" | "admin"), "disabled_tools",
+"max_image_px" (256 à 1920) }` (400 pour un outil inconnu ou une valeur hors
+bornes ; un nom déjà enregistré mais inconnu, outil renommé ou faute de
+frappe dans `config.toml`, est simplement retiré), répond comme `GET`, et écrit `mcp.ui.toml` (0600, inclus dans la
+sauvegarde). Aussi dans `config.toml`, section `[mcp]`.
+
+Pont stdio pour les clients qui ne parlent que stdio : `rustnvr mcp --url
+https://hôte:port [--token-env RUSTNVR_TOKEN] [--ca-file ca.pem] [--insecure]`
+(jeton lu dans la variable d'environnement, jamais en argument). Avertissement
+sur stderr pour une adresse `http://` vers une autre machine : le jeton y
+circule en clair. RustNVR sur un serveur et le client sur un autre poste :
+lancer le pont sur le serveur par SSH (`ssh hôte 'RUSTNVR_TOKEN=$(cat
+~/.rustnvr-token) rustnvr mcp --url https://127.0.0.1:port --insecure'`).
 
 ### Hors API
 

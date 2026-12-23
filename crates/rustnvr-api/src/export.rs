@@ -8,10 +8,10 @@
 //! directory next to the H.264 cache and removed after a while.
 
 use crate::dto::RecordingDto;
-use crate::routes::{ApiError, RangeQuery, camera_recordings};
+use crate::routes::{ApiError, RangeQuery, recordings_in};
 use crate::state::ApiState;
 use axum::Json;
-use axum::extract::{Path, Query, Request, State};
+use axum::extract::{Path, Request, State};
 use axum::http::{HeaderValue, header};
 use axum::response::{IntoResponse, Response};
 use rustnvr_recorder::scan::scan;
@@ -37,29 +37,29 @@ const NAME_MARK: &str = "--";
 /// Body of `POST /cameras/{id}/export`.
 #[derive(Deserialize)]
 pub(crate) struct ExportInput {
-    from_ms: i64,
-    to_ms: i64,
+    pub(crate) from_ms: i64,
+    pub(crate) to_ms: i64,
     /// Converts the picture to H.264 (for players without H.265).
     #[serde(default)]
-    h264: bool,
+    pub(crate) h264: bool,
 }
 
 /// A prepared extract.
 #[derive(Serialize)]
 pub(crate) struct ExportDto {
     /// Download URL (`GET`, Range requests supported).
-    url: String,
+    pub(crate) url: String,
     /// Suggested file name.
-    name: String,
+    pub(crate) name: String,
     /// File size.
-    bytes: u64,
+    pub(crate) bytes: u64,
     /// Recorded duration in the file (the gaps are not included).
-    duration_ms: i64,
+    pub(crate) duration_ms: i64,
     /// Start of the extract: the requested time, or the key frame before it
     /// when the picture is copied (or the first recording, if later).
-    start_ms: i64,
+    pub(crate) start_ms: i64,
     /// The picture was converted to H.264.
-    h264: bool,
+    pub(crate) h264: bool,
 }
 
 /// One export at a time (a conversion uses every core).
@@ -69,7 +69,7 @@ static NEXT: AtomicU64 = AtomicU64::new(1);
 
 /// Segments to join, back-to-back: a segment overlapping the previous one
 /// (the same period on another destination) is skipped.
-fn chain(list: Vec<RecordingDto>) -> Vec<RecordingDto> {
+pub(crate) fn chain(list: Vec<RecordingDto>) -> Vec<RecordingDto> {
     let mut out: Vec<RecordingDto> = Vec::new();
     for r in list {
         if out
@@ -167,6 +167,16 @@ pub(crate) async fn prepare(
     Path(id): Path<String>,
     Json(input): Json<ExportInput>,
 ) -> Result<Json<ExportDto>, ApiError> {
+    Ok(Json(prepare_export(&state, id, input).await?))
+}
+
+/// Prepares the extract of camera `id` (the caller checks the account sees
+/// the camera); answers when the file is ready.
+pub(crate) async fn prepare_export(
+    state: &Arc<ApiState>,
+    id: String,
+    input: ExportInput,
+) -> Result<ExportDto, ApiError> {
     let (from, to) = (input.from_ms, input.to_ms);
     if to <= from {
         return Err(ApiError::bad_request("la fin doit être après le début"));
@@ -179,12 +189,7 @@ pub(crate) async fn prepare(
             "l'export nécessite FFmpeg, qui n'a pas pu être lancé (voir live.ffmpeg)",
         ));
     }
-    let Json(list) = camera_recordings(
-        State(state.clone()),
-        Path(id.clone()),
-        Query(RangeQuery { from, to }),
-    )
-    .await?;
+    let list = recordings_in(state, id.clone(), RangeQuery { from, to }).await?;
     // Privacy masks are burned into the picture: the extract is converted.
     let masks = state
         .camera(&id)
@@ -274,7 +279,7 @@ pub(crate) async fn prepare(
     // so that the key frame itself is kept.
     let settings = state.live_settings();
     let export = |hw: Option<&crate::hwaccel::HwEncoder>| {
-        let mut cmd = Command::new(&settings.ffmpeg);
+        let mut cmd = Command::from(rustnvr_core::child::command(&settings.ffmpeg));
         if let Some(hw) = hw {
             hw.apply_env(&mut cmd);
         }
@@ -353,14 +358,14 @@ pub(crate) async fn prepare(
         tokio::time::sleep(KEEP_EXPORT).await;
         let _ = tokio::fs::remove_file(later).await;
     });
-    Ok(Json(ExportDto {
+    Ok(ExportDto {
         url: format!("/api/v1/exports/{file}"),
         name,
         bytes,
         duration_ms,
         start_ms: start,
         h264,
-    }))
+    })
 }
 
 /// Longest journey export, and longest part of it per camera.
@@ -437,12 +442,7 @@ pub(crate) async fn prepare_journey(
     let mut inputs = Vec::new();
     for (i, from, to) in periods {
         let camera = events[i].camera.as_str().to_owned();
-        let Json(list) = camera_recordings(
-            State(state.clone()),
-            Path(camera.clone()),
-            Query(RangeQuery { from, to }),
-        )
-        .await?;
+        let list = recordings_in(&state, camera.clone(), RangeQuery { from, to }).await?;
         let segments = chain(list);
         let Some(first) = segments.first() else {
             continue;
@@ -556,64 +556,34 @@ async fn convert_journey(
     out: &std::path::Path,
     banners: bool,
 ) -> Result<(), String> {
-    let mut cmd = Command::new(ffmpeg);
-    cmd.current_dir(work)
-        .args(["-hide_banner", "-nostdin", "-loglevel", "error", "-y"]);
-    for (i, input) in inputs.iter().enumerate() {
-        let list: String = std::iter::once("ffconcat version 1.0\n".to_owned())
-            .chain(input.files.iter().map(|f| format!("file {}\n", quote(f))))
-            .collect();
-        let list_path = work.join(format!("l{i}.txt"));
-        tokio::fs::write(&list_path, list)
-            .await
-            .map_err(|e| e.to_string())?;
-        tokio::fs::write(work.join(format!("t{i}.txt")), &input.banner)
-            .await
-            .map_err(|e| e.to_string())?;
-        cmd.args(["-f", "concat", "-safe", "0", "-i"])
-            .arg(&list_path);
-    }
-    // The concat demuxer takes its streams from the first file of a list.
-    let firsts: Vec<Option<PathBuf>> = inputs.iter().map(|i| i.files.first().cloned()).collect();
-    let audio = tokio::task::spawn_blocking(move || {
-        firsts
-            .iter()
-            .map(|f| f.as_deref().is_some_and(rustnvr_recorder::scan::has_audio))
-            .collect::<Vec<bool>>()
-    })
-    .await
-    .map_err(|e| e.to_string())?;
-    let parts: Vec<(&str, i64, i64, bool)> = inputs
+    let parts: Vec<crate::journeys::VideoPart> = inputs
         .iter()
-        .zip(&audio)
-        .map(|(i, a)| (i.masks.as_str(), i.offset_ms, i.length_ms, *a))
+        .map(|i| crate::journeys::VideoPart {
+            files: i.files.clone(),
+            offset_ms: i.offset_ms,
+            length_ms: i.length_ms,
+            masks: i.masks.clone(),
+            banner: i.banner.clone(),
+        })
         .collect();
-    cmd.args([
-        "-filter_complex",
-        &crate::journeys::video_graph(&parts, JOURNEY_SIZE, 25, banners),
-    ])
-    .args(["-map", "[out]"]);
-    if audio.contains(&true) {
-        cmd.args(["-map", "[aout]", "-c:a", "aac", "-b:a", "64k"]);
-    } else {
-        cmd.arg("-an");
-    }
-    cmd.args(["-c:v", "libx264", "-preset", "veryfast", "-crf", "23"])
-        .args(["-movflags", "+faststart", "-f", "mp4"])
-        .arg(out)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    let output = tokio::time::timeout(EXPORT_TIMEOUT, cmd.output())
+    let format = crate::journeys::VideoFormat {
+        size: JOURNEY_SIZE,
+        fps: 25,
+        crf: 23,
+    };
+    crate::journeys::make_video(ffmpeg, work, &parts, out, format, banners, EXPORT_TIMEOUT)
         .await
-        .map_err(|_| "export trop long, abandonné".to_owned())?
-        .map_err(|e| format!("FFmpeg n'a pas pu être lancé : {e}"))?;
-    if output.status.success() {
-        return Ok(());
-    }
-    let detail = String::from_utf8_lossy(&output.stderr);
-    Err(crate::hwaccel::failure_reason(&detail).unwrap_or_else(|| "échec de FFmpeg".to_owned()))
+        .map_err(|e| {
+            crate::hwaccel::failure_reason(&e).unwrap_or_else(|| {
+                e.lines()
+                    .rev()
+                    .find(|l| !l.trim().is_empty())
+                    .unwrap_or("échec de FFmpeg")
+                    .chars()
+                    .take(160)
+                    .collect()
+            })
+        })
 }
 
 /// `GET /exports/{file}`: downloads a prepared extract.

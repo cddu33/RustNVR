@@ -6,6 +6,7 @@
 //! recording, detection and integrations stay independent of each other.
 
 pub mod camera;
+pub mod child;
 pub mod config;
 pub mod detection;
 pub mod events;
@@ -13,7 +14,10 @@ pub mod journey;
 pub mod media;
 pub mod rtsp;
 pub mod schedule;
+pub mod sealed;
 pub mod secret;
+pub mod timelapse;
+pub mod usage;
 
 pub use camera::{CameraId, InvalidCameraId, StreamRole};
 pub use config::{Config, ConfigError};
@@ -21,7 +25,9 @@ pub use detection::{
     CrossingDirection, CrossingLine, DetectedObject, DetectionEvent, EventKind, MotionSettings,
     MotionZone, PrivacyMask, presence,
 };
-pub use events::{EventBus, NvrEvent, PictureProblem, SegmentInfo, StreamState};
+pub use events::{
+    EventBus, EventClipState, NvrEvent, PictureProblem, SegmentInfo, StreamState, TimelapseReady,
+};
 pub use media::{
     AudioParams, AudioSample, FrameAudio, StreamItem, VideoCodec, VideoFrame, VideoParams,
 };

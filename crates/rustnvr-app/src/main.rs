@@ -102,6 +102,24 @@ enum Command {
         #[arg(long)]
         password_env: Option<String>,
     },
+    /// Stdio bridge to the MCP server of a running RustNVR, for AI
+    /// assistants that start local MCP servers (Claude Desktop): one
+    /// JSON-RPC message per line on stdin, answers on stdout, logs on stderr.
+    Mcp {
+        /// Address of RustNVR, e.g. `https://192.168.1.10:8443`.
+        #[arg(long)]
+        url: String,
+        /// Environment variable holding the API token (`rnvr_…`), kept out
+        /// of the command line.
+        #[arg(long, default_value = "RUSTNVR_TOKEN")]
+        token_env: String,
+        /// Certificate (PEM) to trust, e.g. RustNVR's self-signed one.
+        #[arg(long)]
+        ca_file: Option<PathBuf>,
+        /// Accept any certificate (self-signed, other name): local network only.
+        #[arg(long)]
+        insecure: bool,
+    },
 }
 
 #[tokio::main]
@@ -118,18 +136,64 @@ async fn main() -> ExitCode {
 }
 
 async fn run(command: Command) -> anyhow::Result<ExitCode> {
+    // The key of the encrypted passwords, before any configuration is read.
+    rustnvr_core::sealed::init_from_env().map_err(anyhow::Error::msg)?;
     match command {
+        Command::Mcp {
+            url,
+            token_env,
+            ca_file,
+            insecure,
+        } => {
+            let token = std::env::var(&token_env)
+                .ok()
+                .map(|t| t.trim().to_owned())
+                .filter(|t| !t.is_empty())
+                .with_context(|| format!("set the API token in ${token_env}"))?;
+            let mut bridge =
+                rustnvr_app::mcp_bridge::Bridge::new(&url, token, ca_file.as_deref(), insecure)?;
+            bridge
+                .relay(
+                    tokio::io::BufReader::new(tokio::io::stdin()),
+                    tokio::io::stdout(),
+                )
+                .await?;
+            Ok(ExitCode::SUCCESS)
+        }
         Command::Run { config } => {
             let config = Config::load(&config)?;
+            if let Some(file) = &config.config_file {
+                let sealed = rustnvr_app::backup::seal_files(file);
+                if !sealed.is_empty() {
+                    tracing::info!(files = ?sealed, "passwords encrypted with the key of the environment");
+                }
+            }
+            // Returns only when there is nothing to restart for.
+            rustnvr_app::nvr::restart_with_intel_driver(&config);
             if config.cameras.is_empty() {
                 tracing::warn!("no camera configured");
             }
+            // Before anything loads: Intel's graphics compiler (OpenVINO on
+            // the chip) installs its own handlers, which must come after
+            // these, or stopping RustNVR aborts it.
+            let shutdown = shutdown_signal()?;
             let nvr = Nvr::start(&config, event_bus(1024)).await?;
-            wait_for_shutdown_signal().await?;
-            Ok(if nvr.shutdown().await {
-                ExitCode::SUCCESS
-            } else {
-                ExitCode::FAILURE
+            let asked = tokio::select! {
+                () = shutdown => None,
+                action = nvr.power_request() => Some(action),
+            };
+            let clean = nvr.shutdown().await;
+            Ok(match asked {
+                // Started again by systemd (Restart=on-failure) or Docker.
+                Some(rustnvr_api::power::PowerAction::Restart) => {
+                    tracing::info!("restarting (asked from the interface)");
+                    ExitCode::from(rustnvr_api::power::RESTART_EXIT_CODE)
+                }
+                // Stays stopped, even after a slow stop (a failure would
+                // be started again by systemd).
+                Some(rustnvr_api::power::PowerAction::Stop) => ExitCode::SUCCESS,
+                None if clean => ExitCode::SUCCESS,
+                _ => ExitCode::FAILURE,
             })
         }
         Command::Health { config } => {
@@ -420,21 +484,29 @@ fn health_url(web: &rustnvr_core::config::WebConfig) -> anyhow::Result<String> {
     ))
 }
 
-async fn wait_for_shutdown_signal() -> anyhow::Result<()> {
+/// Installs the SIGTERM and SIGINT (Ctrl-C) handlers at once and returns
+/// what waits for one of them.
+fn shutdown_signal() -> anyhow::Result<impl std::future::Future<Output = ()>> {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind, signal};
         let mut term = signal(SignalKind::terminate()).context("cannot install SIGTERM handler")?;
-        tokio::select! {
-            r = tokio::signal::ctrl_c() => r.context("cannot listen for SIGINT")?,
-            _ = term.recv() => {}
-        }
+        let mut int = signal(SignalKind::interrupt()).context("cannot install SIGINT handler")?;
+        Ok(async move {
+            tokio::select! {
+                _ = term.recv() => {}
+                _ = int.recv() => {}
+            }
+        })
     }
     #[cfg(not(unix))]
-    tokio::signal::ctrl_c()
-        .await
-        .context("cannot listen for Ctrl-C")?;
-    Ok(())
+    {
+        Ok(async {
+            if let Err(e) = tokio::signal::ctrl_c().await {
+                tracing::error!(error = %e, "cannot listen for Ctrl-C");
+            }
+        })
+    }
 }
 
 #[cfg(test)]
