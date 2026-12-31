@@ -69,7 +69,13 @@ passe de HTTP Basic avec le nom du compte. Seul son SHA-256 est gardé ; sa
 dernière utilisation est notée (à la minute près). Un jeton en lecture seule
 ne modifie rien (403, comme un lecteur), même pour un administrateur. Aucun
 jeton n'accède à `/auth/…` ni à `/users…` (403) : il ne gère ni comptes, ni
-mots de passe, ni double authentification, ni jetons.
+mots de passe, ni double authentification, ni jetons. Aucun jeton n'accède non
+plus à `/backup…` ni à `POST /updates/install` (403).
+
+**Connexions longues.** Le direct (WebSocket et WebRTC), `/ws` et
+`/cameras/{id}/talk/ws` se ferment en quelques secondes quand ce qui les a
+ouvertes n'est plus valable : déconnexion, session finie, jeton révoqué, mot
+de passe changé, compte supprimé, caméra retirée au compte.
 
 | Route | Accès | Rôle |
 |---|---|---|
@@ -448,7 +454,8 @@ propres réglages sur un écran (favori d'une tablette).
 ### `GET /api/v1/journeys/settings` · `PUT /api/v1/journeys/settings` · `GET /api/v1/journeys/{id}`
 
 Trajets entre caméras (`capabilities.journeys`, 503 sans base de données).
-Les flèches disent quelle caméra peut suivre quelle autre :
+Les flèches disent quelle caméra peut suivre quelle autre (un compte limité à
+certaines caméras ne reçoit que les flèches entre elles) :
 
 ```json
 { "links": [
@@ -1383,7 +1390,19 @@ vaut `•••` et `kind` est toujours donné. Écrits dans `webhooks.ui.toml` 
   plus, son AAC, masques de confidentialité incrustés, 9 Mo au plus (sinon pas
   envoyé). Discord : pièce jointe `evenement.mp4` ; ntfy : pièce jointe ;
   Telegram : `sendVideo`. Une vidéo à la fois est convertie. Pas de vidéo pour
-  le JSON de RustNVR.
+  le JSON de RustNVR. `messages.clip` choisit son message (variables d'un
+  événement, `{heure}` et `{date}` à son début) ; sans lui, elle est sans son
+  comme les messages `objects`. Un webhook appelé pour `objects` sans `motion`
+  n'a pas de vidéo d'un événement sans objet reconnu.
+- `clip_only` (facultatif, `false` par défaut, après la 2026.12.02 ; sans
+  effet sans `clip`) : la vidéo seule, sans les appels `motion`, `objects` et
+  `end` de l'événement. Si elle ne peut pas être faite ou envoyée, le message
+  `objects` (ou `motion`) part à sa place, avec l'image si `image`. Les autres
+  appels (passages, description, pannes) ne changent pas.
+- Langue des messages Discord, ntfy et Telegram (après la 2026.12.02) : celle
+  de RustNVR (`PUT /settings/language` ; français si elle n'est pas choisie),
+  `{etat}`, `{sens}`, `{objet}` et `{date}` compris ; les exemples ci-dessous
+  sont en français. Le JSON est le même dans toutes les langues.
 - `journeys` (facultatif, `false` par défaut) : regroupe les trajets entre
   caméras (`/journeys/settings`). La première caméra d'un trajet est appelée
   comme d'habitude ; les suivantes ne le sont plus (ni `motion` arrivé
@@ -1490,7 +1509,7 @@ vaut `•••` et `kind` est toujours donné. Écrits dans `webhooks.ui.toml` 
 ### `POST /api/v1/backup` · `POST /api/v1/backup/inspect` · `POST /api/v1/backup/restore`
 
 Sauvegarde de la configuration, réservée aux administrateurs (elle contient
-tous les mots de passe). Contenu : le fichier de configuration, les fichiers
+tous les mots de passe) et refusée aux jetons d'API, même complets (403). Contenu : le fichier de configuration, les fichiers
 écrits par l'interface (`cameras.ui.toml`, `storage.ui.toml`,
 `settings.ui.toml`, `mqtt.ui.toml`, `ai.ui.toml`, `webhooks.ui.toml`,
 `updates.ui.toml`, `backup.ui.toml`), les réglages de détection de chaque caméra (zones,
@@ -1599,8 +1618,10 @@ autre (`[updates] repository`, Gitea, Forgejo ou GitHub) ; `repository` vaut
 - `can_install` : une mise à jour peut être demandée d'ici (service systemd
   installé par `install.sh`, avec son unité `rustnvr-update.path` ; jamais
   sous Docker).
-- `POST /install` (administrateur) : `{ "version": "v2026.12.01" }` (une
-  étiquette `v` suivie de trois nombres, 400 sinon) → 202 et l'état. RustNVR,
+- `POST /install` (administrateur, jamais un jeton d'API) :
+  `{ "version": "v2026.12.01" }` (une étiquette `v` suivie de trois nombres,
+  pas plus ancienne que la version installée, 400 sinon ; `rustnvr-update` le
+  vérifie aussi) → 202 et l'état. RustNVR,
   qui tourne sans droits root, écrit seulement cette version dans
   `/var/lib/rustnvr/update-request` ; l'unité root `rustnvr-update.path` lance
   alors `rustnvr-update --from-request`, qui ne lit que l'étiquette, télécharge
@@ -1684,6 +1705,9 @@ Réponse : `{ "ok": true, "ms": 950, "device": "CPU", "error": null }`, ou
 injoignable, autre chose qu'un serveur de reconnaissance sur ce port, 404 sans
 module de détection, détection en échec, délai dépassé, variable de clé
 d'API absente). 400 si l'adresse ne commence pas par `http://` ou `https://`.
+
+`GET /ai` est réservé aux administrateurs (403 pour un lecteur) : plaques
+connues, adresse du serveur.
 
 Réglages de la reconnaissance d'objets (section `[ai]`), modifiables depuis
 l'interface et appliqués sans redémarrage :

@@ -120,7 +120,9 @@ cachée ne coûte ni réseau, ni décodage, ni travail serveur.
 créer le tampon (message explicite sinon, typiquement H.265), suit le bord du
 direct (saut si plus de 1,5 s de retard), purge le tampon au-delà de 10 s
 derrière la lecture, se reconnecte avec backoff (1 s → 15 s) et relance la
-connexion si rien n'arrive pendant 10 s. Le badge « LIVE » n'apparaît que
+connexion si rien n'arrive pendant 10 s. Si l'image arrive mais que rien de
+plus ne devient lisible pendant 3 s (`SILENT_TRACK_MS` : piste son annoncée
+mais vide), il se reconnecte sans le son. Le badge « LIVE » n'apparaît que
 lorsque l'image défile réellement.
 
 **Conversion H.264.** Si le navigateur ne décode pas le codec reçu (H.265 dans

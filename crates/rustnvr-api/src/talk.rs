@@ -11,7 +11,7 @@
 //!   `{"type":"ready","codec":"G.711 µ-law"}` once the camera accepted, and
 //!   closes with a reason on failure. One person at a time per camera.
 
-use crate::auth::Principal;
+use crate::auth::{Principal, RightsWatch};
 use crate::routes::{ApiError, control};
 use crate::state::ApiState;
 use axum::Json;
@@ -266,8 +266,11 @@ pub(crate) async fn socket(
             "quelqu'un parle déjà par cette caméra",
         )
     })?;
-    let user = who.and_then(|p| p.username);
-    Ok(ws.on_upgrade(move |socket| run(state, socket, target, speaking, user)))
+    let user = who.as_ref().and_then(|p| p.username.clone());
+    Ok(ws.on_upgrade(move |socket| {
+        let rights = RightsWatch::start(state.clone(), who, id, true);
+        run(state, socket, target, speaking, user, rights)
+    }))
 }
 
 async fn run(
@@ -276,6 +279,7 @@ async fn run(
     target: rustnvr_core::RtspTarget,
     speaking: Speaking,
     user: Option<String>,
+    rights: RightsWatch,
 ) {
     let camera = speaking.camera.clone();
     let mut back = match Backchannel::open(&target, CAMERA_TIMEOUT).await {
@@ -302,6 +306,7 @@ async fn run(
         let next = tokio::select! {
             next = tokio::time::timeout(IDLE, socket.recv()) => next,
             () = state.shutdown.cancelled() => break Some("RustNVR s'arrête".to_owned()),
+            () = rights.withdrawn() => break Some("le droit de parler a été retiré".to_owned()),
         };
         match next {
             Err(_) => break Some("aucun son reçu depuis 30 s".to_owned()),
@@ -378,6 +383,7 @@ mod tests {
             cameras: None,
             read_only: false,
             token: false,
+            credential: crate::auth::Credential::default(),
         };
         assert!(may_talk(&state, Some(&admin)).await);
         assert!(may_talk(&state, None).await, "open access");

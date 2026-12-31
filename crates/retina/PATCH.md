@@ -1,6 +1,6 @@
-# retina 0.4.21, patched for RustNVR
+# retina 0.4.23, patched for RustNVR
 
-A copy of [retina](https://crates.io/crates/retina) 0.4.21 (Scott Lamb, MIT
+A copy of [retina](https://crates.io/crates/retina) 0.4.23 (Scott Lamb, MIT
 OR Apache-2.0), from crates.io, used by the root `Cargo.toml` through
 `[patch.crates-io]`. Everything is unchanged except the parts marked
 "RustNVR patch":
@@ -36,7 +36,7 @@ OR Apache-2.0), from crates.io, used by the root `Cargo.toml` through
   dev-dependency is not in the crates.io package, so the tests did not
   build).
 
-retina 0.4.22 (2026-11-12) still fails on these sequences. To drop this
+retina 0.4.23 (2026-12-28) still fails on these sequences. To drop this
 copy: once a retina release keeps them, remove the `[patch.crates-io]`
 entry and `exclude` in the root `Cargo.toml`, delete this directory and
 update `retina` in `Cargo.lock`.

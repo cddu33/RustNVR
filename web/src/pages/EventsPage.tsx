@@ -9,7 +9,7 @@ import { EmptyState, ErrorState, LoadingState, Unavailable } from '../components
 import { Segmented } from '../components/ui/Tabs'
 import { useCapability, useIsDemo, useLive } from '../data/DataContext'
 import { deleteEvent, deleteEvents, describeEvent, getAi, getMotion } from '../api/endpoints'
-import { useAuth, useReadOnly } from '../auth/AuthGate'
+import { useAuth, useIsViewer, useReadOnly } from '../auth/AuthGate'
 import { ConfirmDialog } from '../components/ui/Modal'
 import { DeleteEventsDialog, type DeletePeriod } from '../components/events/DeleteEventsDialog'
 import { formatTime } from '../lib/format'
@@ -77,7 +77,9 @@ export function EventsPage() {
   // Plates known by their owner (`ai.known_plates`), to pick one by its
   // name instead of typing it: the search is the same, on the plate.
   // The vision model being ready offers « Décrire » on each event.
-  const aiView = useAsync(() => (ai && !demo ? getAi().catch(() => null) : Promise.resolve(null)), [ai, demo])
+  // Both are for administrators, as the settings they come from.
+  const viewer = useIsViewer()
+  const aiView = useAsync(() => (ai && !demo && !viewer ? getAi().catch(() => null) : Promise.resolve(null)), [ai, demo, viewer])
   const knownList = useMemo(() => (aiView.data?.settings.plates ? (aiView.data.settings.known_plates ?? []) : []), [aiView.data])
   const visionReady = aiView.data?.vision_active === true
   const knownPlates = useMemo(() => {
@@ -417,7 +419,7 @@ export function EventsPage() {
                 <JourneyCard id={i.id} events={i.events} name={name} onClick={onItem(i, () => navigate(journeyPlaybackUrl(i.events)))} />
               </div>
             ) : (
-              <div key={i.event.id} className={`group relative ${ring(i)}`}>
+              <div key={i.event.id} className={`group relative min-w-0 ${ring(i)}`}>
                 {tick(i, 'top-2 left-2')}
                 <EventCard event={i.event} cameraName={name(i.event.camera)} onClick={onItem(i, () => open(i.event.camera, i.event.start_ms))} />
                 {trash(i.event, 'absolute top-2 right-2')}

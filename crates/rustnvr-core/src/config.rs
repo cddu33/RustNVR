@@ -1254,7 +1254,8 @@ pub enum WebhookEvent {
     Ai,
     /// The video clip of an ended event is ready (`[mqtt.clips]`), with its
     /// address. JSON webhooks only (Discord, ntfy and Telegram send their
-    /// own clip). Limited by cameras and objects.
+    /// own clip, whose message is the one chosen for this kind). Limited by
+    /// cameras and objects.
     Clip,
     /// A video of a time-lapse rule is ready, with its address. JSON
     /// webhooks only. Limited by cameras, not by objects.
@@ -1369,6 +1370,11 @@ pub struct WebhookConfig {
     /// too, once its recording is finished (about a minute later).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub clip: bool,
+    /// With `clip`: the video alone, without the messages before it (motion,
+    /// objects, end of the event). An event whose video cannot be made or
+    /// sent is still told, by its message.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub clip_only: bool,
     /// Journeys between cameras: the first camera of a journey is called as
     /// usual, the next ones are not, and one message sums the journey up at
     /// its end (with its video when `clip`).
@@ -3972,6 +3978,7 @@ mod webhook_tests {
             cooldown_minutes: 0,
             schedule: Vec::new(),
             clip: false,
+            clip_only: false,
             journeys: false,
         }
     }
