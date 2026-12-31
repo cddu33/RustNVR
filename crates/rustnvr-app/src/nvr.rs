@@ -2478,7 +2478,7 @@ impl NvrControl for Controller {
         &self,
         hook: rustnvr_core::config::WebhookConfig,
     ) -> BoxFuture<'_, rustnvr_api::WebhookTestResult> {
-        Box::pin(async move { webhooks::test(&hook).await })
+        Box::pin(async move { webhooks::test(&self.0, &hook).await })
     }
 
     fn manual_event(

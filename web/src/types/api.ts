@@ -1254,6 +1254,8 @@ export interface Webhook {
   schedule?: TimeRange[]
   /** Discord, ntfy, Telegram: a short video of each event called, about a minute after it. */
   clip?: boolean
+  /** With `clip`: the video alone, without the motion, objects and end messages (the alert goes when the video cannot). */
+  clip_only?: boolean
   /** Journeys between cameras: the next cameras of a journey are silent, one message sums it up at its end. */
   journeys?: boolean
 }

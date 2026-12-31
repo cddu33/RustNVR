@@ -1052,6 +1052,179 @@ async fn long_connections_follow_the_camera_rights() {
     nvr.shutdown().await;
 }
 
+/// Waits for the close frame of a WebSocket; its reason.
+async fn ws_closed(s: &mut TcpStream) -> String {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        assert!(Instant::now() < deadline, "the connection stayed open");
+        match ws_frame(s, Duration::from_secs(12)).await {
+            Some((8, payload)) => {
+                return String::from_utf8_lossy(payload.get(2..).unwrap_or_default()).into_owned();
+            }
+            Some(_) => {}
+            None => panic!("no close frame"),
+        }
+    }
+}
+
+/// Open connections end with what opened them: a token revoked, a session
+/// signed out, a password changed; the others go on. A viewer learns
+/// neither the known plates nor the cameras hidden from it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn open_connections_end_with_their_credential() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = MockServerConfig::new(Fixture::h264());
+    cfg.frame_interval = Duration::from_millis(40);
+    let server = MockRtspServer::start(cfg).await.unwrap();
+    let config_path = dir.path().join("config.toml");
+    let cameras: String = ["jardin", "garage", "salon"]
+        .iter()
+        .map(|id| {
+            format!(
+                "[[cameras]]\nid = \"{id}\"\nmain = {{ url = \"{}\" }}\n",
+                server.url()
+            )
+        })
+        .collect();
+    std::fs::write(
+        &config_path,
+        format!(
+            "[storage]\nrecordings_dir = \"{}\"\n[metrics]\nlog_interval_seconds = 0\n[web]\nlisten = \"127.0.0.1:0\"\nstatic_dir = \"/nonexistent-rustnvr-web\"\n{cameras}",
+            dir.path().join("rec").display()
+        ),
+    )
+    .unwrap();
+    let config = Config::load_with_env(&config_path, |_| None).unwrap();
+    let nvr = Nvr::start(&config, event_bus(256)).await.unwrap();
+    let addr = nvr.web_addr().unwrap();
+    // Open access, before any account.
+    let mut open = ws_open(addr, "/api/v1/ws", "").await.expect("open access");
+    let r = http(
+        addr,
+        "POST",
+        "/api/v1/auth/setup",
+        Some(r#"{"username":"admin","password":"tres-secret-1"}"#),
+        "",
+    )
+    .await;
+    let admin = session_cookie(&r);
+    ws_closed(&mut open).await;
+
+    let r = http(
+        addr,
+        "POST",
+        "/api/v1/users",
+        Some(r#"{"username":"anne","password":"anne-12345","role":"viewer","cameras":["jardin","garage"]}"#),
+        &admin,
+    )
+    .await;
+    assert_eq!(r.status, 201, "{}", r.body);
+    let login = || async {
+        let r = http(
+            addr,
+            "POST",
+            "/api/v1/auth/login",
+            Some(r#"{"username":"anne","password":"anne-12345"}"#),
+            "",
+        )
+        .await;
+        session_cookie(&r)
+    };
+    let (tablet, phone) = (login().await, login().await);
+    let r = http(
+        addr,
+        "POST",
+        "/api/v1/auth/tokens",
+        Some(r#"{"name":"Script"}"#),
+        &tablet,
+    )
+    .await;
+    let id = r.body["id"].as_i64().unwrap();
+    let token = format!(
+        "Authorization: Bearer {}\r\n",
+        r.body["token"].as_str().unwrap()
+    );
+
+    // The arrows between the cameras it sees, and no AI settings.
+    let links = r#"{"links":[{"from":"jardin","to":"garage","max_delay_s":30,"both_ways":true},
+        {"from":"garage","to":"salon","max_delay_s":30,"both_ways":true}]}"#;
+    let r = http(
+        addr,
+        "PUT",
+        "/api/v1/journeys/settings",
+        Some(links),
+        &admin,
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let r = http(addr, "GET", "/api/v1/journeys/settings", None, &tablet).await;
+    assert_eq!(r.body["links"].as_array().unwrap().len(), 1, "{}", r.body);
+    assert!(!r.body.to_string().contains("salon"), "{}", r.body);
+    let r = http(addr, "GET", "/api/v1/journeys/settings", None, &admin).await;
+    assert_eq!(r.body["links"].as_array().unwrap().len(), 2);
+    for who in [&tablet, &token] {
+        assert_eq!(http(addr, "GET", "/api/v1/ai", None, who).await.status, 403);
+    }
+    assert_eq!(
+        http(addr, "GET", "/api/v1/ai", None, &admin).await.status,
+        200
+    );
+
+    let live = "/api/v1/cameras/jardin/live?stream=main";
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut by_token = loop {
+        if let Some(s) = ws_open(addr, live, &token).await {
+            break s;
+        }
+        assert!(Instant::now() < deadline, "jardin never streamed");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    let mut state_token = ws_open(addr, "/api/v1/ws", &token).await.unwrap();
+    let mut by_tablet = ws_open(addr, live, &tablet).await.unwrap();
+    let mut by_phone = ws_open(addr, live, &phone).await.unwrap();
+    let basic_anne = basic("anne", "anne-12345");
+    let mut by_password = ws_open(addr, live, &basic_anne).await.unwrap();
+
+    // The token revoked: its live view and its state socket only.
+    let path = format!("/api/v1/auth/tokens/{id}");
+    let r = http(addr, "DELETE", &path, None, &tablet).await;
+    assert_eq!(r.status, 204);
+    assert_eq!(
+        ws_closed(&mut by_token).await,
+        "access to this camera withdrawn"
+    );
+    ws_closed(&mut state_token).await;
+
+    // Signed out on the tablet: the phone goes on.
+    let r = http(addr, "POST", "/api/v1/auth/logout", None, &tablet).await;
+    assert!(r.status < 300, "{}", r.status);
+    assert_eq!(
+        ws_closed(&mut by_tablet).await,
+        "access to this camera withdrawn"
+    );
+    for (who, s) in [("phone", &mut by_phone), ("password", &mut by_password)] {
+        let until = Instant::now() + Duration::from_secs(7);
+        while Instant::now() < until {
+            let frame = ws_frame(s, Duration::from_secs(10)).await;
+            assert!(matches!(frame, Some((op, _)) if op != 8), "{who} closed");
+        }
+    }
+
+    // The password changed by the administrator: everything else ends.
+    let r = http(
+        addr,
+        "PUT",
+        "/api/v1/users/anne",
+        Some(r#"{"password":"anne-67890"}"#),
+        &admin,
+    )
+    .await;
+    assert_eq!(r.status, 204, "{}", r.body);
+    ws_closed(&mut by_phone).await;
+    ws_closed(&mut by_password).await;
+    nvr.shutdown().await;
+}
+
 fn unix_now() -> i64 {
     i64::try_from(
         std::time::SystemTime::now()
@@ -1270,6 +1443,29 @@ async fn two_step_login_and_api_tokens() {
         http(addr, "GET", "/api/v1/users", None, &full).await.status,
         403
     );
+    // Nor does any token take the backups (every password is in them), put
+    // one back, or install a version.
+    let phrase = r#"{"passphrase":"une-phrase-de-test"}"#;
+    let old = r#"{"version":"v2026.12.01"}"#;
+    for (method, path, body) in [
+        ("POST", "/api/v1/backup", Some(phrase)),
+        ("POST", "/api/v1/backup/inspect", Some("{}")),
+        ("POST", "/api/v1/backup/restore", Some("{}")),
+        ("GET", "/api/v1/backup/auto", None),
+        ("POST", "/api/v1/backup/auto/run", None),
+        ("POST", "/api/v1/updates/install", Some(old)),
+    ] {
+        for (who, token) in [("full", &full), ("read-only", &bearer)] {
+            let r = http(addr, method, path, body, token).await;
+            assert_eq!(r.status, 403, "{who} token on {path}: {}", r.body);
+        }
+    }
+    let r = http(addr, "POST", "/api/v1/backup", Some(phrase), &admin).await;
+    assert_eq!(r.status, 200, "the administrator still can");
+    // Never back to an older version, even for the administrator.
+    let r = http(addr, "POST", "/api/v1/updates/install", Some(old), &admin).await;
+    assert_eq!(r.status, 400);
+    assert!(r.body.to_string().contains("plus ancienne"), "{}", r.body);
     // Listed without their secret, with their last use; revoked.
     let r = http(addr, "GET", "/api/v1/auth/tokens", None, &admin).await;
     let list = r.body.as_array().unwrap();

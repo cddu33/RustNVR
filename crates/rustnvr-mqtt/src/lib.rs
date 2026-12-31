@@ -206,9 +206,12 @@ fn counts_of(counters: &[Counter], e: &DetectionEvent, keep: bool) -> Option<Vec
 /// Whether the text of `key` in the translation files of the interface is
 /// used by the server: names of the Home Assistant entities
 /// (`homeAssistant.*`) and of the recognized objects (`objects.*`,
-/// `common.person`).
+/// `common.person`), messages of the notifications (`notifications.*`).
 pub fn server_text(key: &str) -> bool {
-    key.starts_with("homeAssistant.") || key.starts_with("objects.") || key == "common.person"
+    ["homeAssistant.", "objects.", "notifications."]
+        .iter()
+        .any(|area| key.starts_with(area))
+        || key == "common.person"
 }
 
 /// Longest text said through a loudspeaker (`sound/say`), in characters.

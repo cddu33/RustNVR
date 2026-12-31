@@ -65,6 +65,21 @@ pub(crate) const API_TOKEN_PREFIX: &str = "rnvr_";
 /// The last use of a token is written at most this often.
 const TOKEN_TOUCH_MS: i64 = 60_000;
 
+/// What a request was accepted with, checked again by the long connections.
+/// Hashes only: never a secret.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Credential {
+    /// Open access, or the credentials of the configuration file.
+    #[default]
+    Open,
+    /// A login session (hash of its cookie).
+    Session(String),
+    /// An API token (its hash).
+    Token(String),
+    /// HTTP Basic with the password (digest of its stored hash).
+    Password(String),
+}
+
 /// Who is making a request.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Principal {
@@ -80,6 +95,9 @@ pub struct Principal {
     /// Signed in with an API token (not with the password).
     #[serde(skip)]
     pub token: bool,
+    /// What it signed in with.
+    #[serde(skip)]
+    pub credential: Credential,
 }
 
 impl Principal {
@@ -96,7 +114,14 @@ impl Principal {
             cameras: cameras.filter(|_| role != "admin"),
             read_only: false,
             token: false,
+            credential: Credential::Open,
         }
+    }
+
+    /// The same, signed in with `credential`.
+    fn with(mut self, credential: Credential) -> Self {
+        self.credential = credential;
+        self
     }
 
     /// Whether this account may see `camera`.
@@ -126,32 +151,113 @@ pub(crate) fn scope(principal: Option<&axum::Extension<Principal>>) -> Option<Ve
 /// the rights of their account again.
 pub(crate) const RIGHTS_PERIOD: Duration = Duration::from_secs(5);
 
-/// Whether the account of a live view may still watch `camera`: false once
-/// the account is removed or limited to other cameras.
-pub(crate) async fn still_sees(state: &ApiState, principal: &Principal, camera: &str) -> bool {
-    refreshed(state, principal)
-        .await
-        .is_some_and(|p| p.sees(camera))
-}
+/// Tries of [`refreshed`] before an unreadable database counts as a refusal.
+const RIGHTS_TRIES: u32 = 3;
+/// Pause between two of these tries.
+const RIGHTS_RETRY: Duration = Duration::from_millis(300);
 
-/// The rights of `principal` as they are now, for a long connection (the
-/// WebSocket) opened before an administrator changed them; `None` when the
-/// account no longer exists.
+/// The rights of `principal` as they are now, for a long connection (state
+/// WebSocket, live view) opened before they changed. `None` when what opened
+/// it is no longer valid: signed out, session ended, token revoked, password
+/// changed, account removed, or accounts created since an open access.
 pub(crate) async fn refreshed(state: &ApiState, principal: &Principal) -> Option<Principal> {
-    let (Some(db), Some(name)) = (state.database.get(), principal.username.as_deref()) else {
+    let Some(db) = state.database.get() else {
         return Some(principal.clone());
     };
     if !state.has_users.load(std::sync::atomic::Ordering::Relaxed) {
         return Some(principal.clone());
     }
-    match db.user_secret(name).await {
-        Ok(Some((_, role))) => {
-            let cameras = db.user_cameras(name).await.ok().flatten();
-            Some(Principal::new(Some(name.to_owned()), &role, cameras))
+    for attempt in 1..=RIGHTS_TRIES {
+        match current_rights(db, principal).await {
+            Ok(now) => return now,
+            Err(error) if attempt == RIGHTS_TRIES => {
+                tracing::warn!(%error, "rights unreadable, long connection closed");
+            }
+            Err(_) => tokio::time::sleep(RIGHTS_RETRY).await,
         }
-        Ok(None) => None,
-        // A database error is not a reason to cut a connection.
-        Err(_) => Some(principal.clone()),
+    }
+    None
+}
+
+/// Checks again the credential `principal` came with.
+async fn current_rights(
+    db: &rustnvr_storage::Database,
+    principal: &Principal,
+) -> Result<Option<Principal>, rustnvr_storage::DbError> {
+    let now = match &principal.credential {
+        // Accounts exist now: an access without one is over.
+        Credential::Open => None,
+        Credential::Session(hash) => db
+            .session_user(hash, unix_ms(SystemTime::now()))
+            .await?
+            .map(|(username, role, cameras)| Principal::new(Some(username), &role, cameras)),
+        Credential::Token(hash) => db.api_token_user(hash).await?.map(token_rights),
+        Credential::Password(digest) => {
+            let Some(name) = principal.username.as_deref() else {
+                return Ok(None);
+            };
+            match db.user_secret(name).await? {
+                Some((hash, role)) if token_hash(&hash) == *digest => {
+                    let cameras = db.user_cameras(name).await?;
+                    Some(Principal::new(Some(name.to_owned()), &role, cameras))
+                }
+                _ => None,
+            }
+        }
+    };
+    Ok(now.map(|p| p.with(principal.credential.clone())))
+}
+
+/// Watches the rights of a long connection on one camera, in a task of its
+/// own: the traffic of the connection cannot delay or cut short a check.
+/// Stops when dropped.
+pub(crate) struct RightsWatch {
+    withdrawn: tokio_util::sync::CancellationToken,
+    _stop: tokio_util::sync::DropGuard,
+}
+
+impl RightsWatch {
+    /// Watches `who` on `camera`; `talking`: the right to talk too.
+    pub(crate) fn start(
+        state: Arc<ApiState>,
+        who: Option<Principal>,
+        camera: String,
+        talking: bool,
+    ) -> Self {
+        let withdrawn = tokio_util::sync::CancellationToken::new();
+        let stop = tokio_util::sync::CancellationToken::new();
+        if let Some(who) = who {
+            let (withdrawn, stop) = (withdrawn.clone(), stop.clone());
+            tokio::spawn(async move {
+                let watch = async {
+                    loop {
+                        tokio::time::sleep(RIGHTS_PERIOD).await;
+                        let allowed = match refreshed(&state, &who).await {
+                            Some(p) if p.sees(&camera) => {
+                                !talking || crate::talk::may_talk(&state, Some(&p)).await
+                            }
+                            _ => false,
+                        };
+                        if !allowed {
+                            return;
+                        }
+                    }
+                };
+                tokio::select! {
+                    () = stop.cancelled() => {}
+                    () = watch => withdrawn.cancel(),
+                }
+            });
+        }
+        Self {
+            withdrawn,
+            _stop: stop.drop_guard(),
+        }
+    }
+
+    /// Resolves once the connection must end.
+    pub(crate) async fn withdrawn(&self) {
+        self.withdrawn.cancelled().await;
     }
 }
 
@@ -252,7 +358,8 @@ async fn token_principal(
     token: &str,
     basic_user: Option<&str>,
 ) -> Option<Principal> {
-    let user = db.api_token_user(&token_hash(token)).await.ok()??;
+    let hash = token_hash(token);
+    let user = db.api_token_user(&hash).await.ok()??;
     if basic_user.is_some_and(|name| name != user.username) {
         return None;
     }
@@ -260,10 +367,15 @@ async fn token_principal(
     if user.last_used_ms.is_none_or(|t| now - t >= TOKEN_TOUCH_MS) {
         let _ = db.touch_api_token(user.id, now).await;
     }
+    Some(token_rights(user).with(Credential::Token(hash)))
+}
+
+/// The rights an API token gives.
+fn token_rights(user: rustnvr_storage::TokenUser) -> Principal {
     let mut principal = Principal::new(Some(user.username), &user.role, user.cameras);
     principal.read_only = user.read_only;
     principal.token = true;
-    Some(principal)
+    principal
 }
 
 fn basic_credentials(headers: &HeaderMap) -> Option<(String, String)> {
@@ -394,11 +506,13 @@ async fn identify(state: &ApiState, headers: &HeaderMap, client: &str) -> Identi
     }
     let db = state.database.get();
     if let (Some(db), Some(token)) = (db, cookie(headers, SESSION_COOKIE))
-        && let Ok(Some((username, role, cameras))) = db
-            .session_user(&token_hash(&token), unix_ms(SystemTime::now()))
-            .await
+        && let hash = token_hash(&token)
+        && let Ok(Some((username, role, cameras))) =
+            db.session_user(&hash, unix_ms(SystemTime::now())).await
     {
-        return Identified::Yes(Principal::new(Some(username), &role, cameras));
+        return Identified::Yes(
+            Principal::new(Some(username), &role, cameras).with(Credential::Session(hash)),
+        );
     }
     let has_users = state.has_users.load(std::sync::atomic::Ordering::Relaxed);
     if let (Some(db), true) = (db, has_users)
@@ -446,6 +560,7 @@ async fn basic_principal(state: &ApiState, user: String, password: String) -> Op
             }
             return None;
         };
+        let digest = token_hash(&hash);
         if !check_password(hash, password).await {
             return None;
         }
@@ -457,7 +572,7 @@ async fn basic_principal(state: &ApiState, user: String, password: String) -> Op
         }
         // Unreadable rights: no camera rather than all of them.
         let cameras = db.user_cameras(&user).await.unwrap_or(Some(Vec::new()));
-        return Some(Principal::new(Some(user), &role, cameras));
+        return Some(Principal::new(Some(user), &role, cameras).with(Credential::Password(digest)));
     }
     // Configuration credentials (no database, or no account yet).
     let (u, p) = state.auth.as_ref()?;
@@ -609,7 +724,30 @@ fn admin_only_read(path: &str) -> bool {
             | "/api/v1/devices/video"
             | "/api/v1/audit"
             | "/api/v1/mcp/settings"
+            // Known plates with the name of their owner, address of the server.
+            | "/api/v1/ai"
     )
+}
+
+/// Why an API token may not use a route, whatever its account: a token is
+/// given to a script or another program, and must not be enough to take
+/// over the accounts, every stored password or the program itself.
+fn refused_to_tokens(path: &str) -> Option<&'static str> {
+    let under = |root: &str| {
+        path.strip_prefix(root)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    };
+    if path.starts_with("/api/v1/auth/") || path.starts_with("/api/v1/users") {
+        Some("un jeton d'API ne peut pas gérer les comptes, les mots de passe ni les jetons")
+    } else if under("/api/v1/backup") {
+        Some(
+            "un jeton d'API ne peut ni faire ni restaurer de sauvegarde : elle contient tous les mots de passe",
+        )
+    } else if path == "/api/v1/updates/install" {
+        Some("un jeton d'API ne peut pas installer de version")
+    } else {
+        None
+    }
 }
 
 /// Path of the MCP endpoint.
@@ -810,14 +948,9 @@ pub(crate) async fn require_auth(
     let method = req.method().clone();
     let username = principal.username.clone();
     let response = if principal.token
-        && (path.starts_with("/api/v1/auth/") || path.starts_with("/api/v1/users"))
+        && let Some(reason) = refused_to_tokens(&path)
     {
-        ApiError::new(
-            StatusCode::FORBIDDEN,
-            "forbidden",
-            "un jeton d'API ne peut pas gérer les comptes, les mots de passe ni les jetons",
-        )
-        .into_response()
+        ApiError::new(StatusCode::FORBIDDEN, "forbidden", reason).into_response()
     } else if principal.read_only && !viewer_may(&method, &path) {
         ApiError::new(
             StatusCode::FORBIDDEN,
@@ -1811,6 +1944,21 @@ mod tests {
             HeaderValue::from_static("https://evil.example"),
         );
         assert!(cross_origin(&h));
+        for path in [
+            "/api/v1/backup",
+            "/api/v1/backup/restore",
+            "/api/v1/backup/auto/run",
+            "/api/v1/updates/install",
+            "/api/v1/users/anne",
+            "/api/v1/auth/tokens",
+        ] {
+            assert!(refused_to_tokens(path).is_some(), "{path}");
+        }
+        for path in ["/api/v1/updates", "/api/v1/cameras", "/api/v1/mcp"] {
+            assert!(refused_to_tokens(path).is_none(), "{path}");
+        }
+        assert!(admin_only_read("/api/v1/ai"));
+        assert!(!admin_only_read("/api/v1/ai/captures"));
         assert!(viewer_may(&Method::GET, "/api/v1/cameras"));
         assert!(viewer_may(&Method::POST, "/api/v1/journeys/41/export"));
         assert!(!viewer_may(&Method::POST, "/api/v1/journeys/41/x/export"));

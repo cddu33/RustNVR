@@ -276,6 +276,13 @@ résumé est dans le [README](../README.fr.md) ; les limites connues aussi.
   et Telegram, une courte vidéo de l'événement en second message (H.264,
   masques compris ; conversion vérifiée avec FFmpeg, ⚠ pas encore reçue sur
   un vrai téléphone).
+- Notifications, après la 2026.12.02 (issue #53) : la vidéo seule sans
+  l'alerte du début (l'alerte part si la vidéo ne peut pas partir), message
+  de la vidéo au choix, messages dans la langue de RustNVR (français,
+  anglais, danois) ; testé de l'événement à un faux serveur ntfy ; vidéo
+  seule et messages en anglais reçus sur un vrai Discord (29/12) ; ⚠ pas
+  encore essayés : événements sur ntfy et Telegram réels, message au choix,
+  danois.
 - Interface dans la barre latérale de Home Assistant (ingress), avec l'app
   « RustNVR Proxy » (dépôt RustNVR-HomeAssistant depuis la 2026.11.11)
   ([wiki](https://github.com/Guiyomee/RustNVR/wiki/FR-Home-Assistant)) ;

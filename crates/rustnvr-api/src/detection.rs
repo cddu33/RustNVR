@@ -634,6 +634,13 @@ pub(crate) async fn install_update(
             input.version
         )));
     }
+    let current = rustnvr_core::release_version();
+    if rustnvr_core::config::is_newer_version(current, &input.version) {
+        return Err(ApiError::bad_request(format!(
+            "{} est plus ancienne que la version installée ({current}) : un retour en arrière se fait dans un terminal, avec rustnvr-update --version",
+            input.version
+        )));
+    }
     let version = input.version.clone();
     let asked = tokio::task::spawn_blocking(move || {
         if !crate::self_update::available() {
